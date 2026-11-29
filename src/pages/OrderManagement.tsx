@@ -1,10 +1,10 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
-  Plus, Search, Bell, Filter, Download, Settings, Factory, Palette, Printer,
+  Plus, Search, Filter, Download, Settings, Factory, Palette, Printer,
   LayoutDashboard, Users, ShoppingBag, FileText, CreditCard, AlertTriangle,
   BookOpen, BarChart3, X, CheckCircle, ChevronDown, ChevronRight, Cloud, RefreshCw,
-  Shirt, Zap, FileSpreadsheet, ArrowLeft
+  Shirt, Zap, FileSpreadsheet, ArrowLeft, Building2, Scissors, TrendingUp
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 
@@ -13,7 +13,7 @@ import { subscribeSyncStatus, type CloudSyncStatus } from '../lib/orderSyncServi
 import KPICards from '../components/orders/KPICards';
 import CustomerPanel from '../components/orders/CustomerPanel';
 import TransactionTable, { Column } from '../components/orders/TransactionTable';
-import OrderForm from '../components/orders/OrderForm';
+import OrderForm, { type StudioOrderPrefill } from '../components/orders/OrderForm';
 import DesignerBillForm from '../components/orders/DesignerBillForm';
 import PrintingModule from '../components/orders/PrintingModule';
 import PaymentDrawer from '../components/orders/PaymentDrawer';
@@ -21,13 +21,20 @@ import LedgerView from '../components/orders/LedgerView';
 import ReportsView from '../components/orders/ReportsView';
 import JobSheetModal from '../components/orders/JobSheetModal';
 import DesignerBillModal from '../components/orders/DesignerBillModal';
+import CompanyProfileModal from '../components/orders/CompanyProfileModal';
 import PaymentsHub from '../components/orders/PaymentsHub';
 import ExpensesView from '../components/orders/ExpensesView';
 import ExpenseModal from '../components/orders/ExpenseModal';
 import MonthlyAllLedgerView from '../components/orders/MonthlyAllLedgerView';
 import AnimatedFinancialDashboard from '../components/orders/AnimatedFinancialDashboard';
+import QuotationsView from '../components/orders/QuotationsView';
+import ProductionFloorView from '../components/orders/ProductionFloorView';
+import OrderProfitView from '../components/orders/OrderProfitView';
 import { ManufacturerOrder, DesignerBill, FactoryExpense } from '../hooks/useOrderStore';
 import { supabase, fetchUserWallet } from '../lib/supabaseClient';
+import {
+  fetchCloudCompanyProfile, getCompanyProfile, saveCompanyProfile, type CompanyProfile
+} from '../lib/companyProfile';
 import { canAccessOrderPortal, getSavedSubscription, isSubscriptionActive, type UserSubscriptionState } from '../lib/subscriptionPlans';
 import { SubscriptionModal } from '../components/studio/SubscriptionModal';
 
@@ -37,45 +44,56 @@ const cn = (...c: (string|undefined|boolean)[]) => c.filter(Boolean).join(' ');
 type BusinessMode = 'all' | BusinessType;
 
 // ─── Sub-navigation items per mode ───────────────────────────────────────────
-type SubView = 'overview' | 'expenses' | 'monthly_ledger' | 'orders' | 'customers' | 'payments' | 'outstanding' | 'ledger' | 'reports' | 'quotations';
+type SubView = 'overview' | 'expenses' | 'order_profit' | 'monthly_ledger' | 'orders' | 'quotations' | 'shop_floor' | 'customers' | 'payments' | 'outstanding' | 'ledger' | 'reports';
 
 interface NavItem { key: SubView; label: string; icon: React.FC<{size?: number; className?: string}> }
 
 const NAV_ALL: NavItem[] = [
   { key: 'overview',       label: 'Overview',          icon: LayoutDashboard },
+  { key: 'quotations',     label: 'Quotations',        icon: FileText        },
+  { key: 'shop_floor',     label: 'Karigar & Stock',   icon: Scissors        },
   { key: 'expenses',       label: 'Factory Expenses',  icon: Zap             },
+  { key: 'order_profit',   label: 'Order Profit',      icon: TrendingUp      },
   { key: 'monthly_ledger', label: 'All Ledger (P&L)',  icon: FileSpreadsheet },
   { key: 'customers',      label: 'Customers',         icon: Users           },
   { key: 'payments',       label: 'Payments & Due',    icon: CreditCard      },
   { key: 'ledger',         label: 'Party Ledger',      icon: BookOpen        },
-  { key: 'reports',        label: 'Reports',           icon: BarChart3       },
+  { key: 'reports',        label: 'Reports & GSTR-1',  icon: BarChart3       },
 ];
 const NAV_MFG: NavItem[] = [
   { key: 'orders',         label: 'Orders',            icon: ShoppingBag     },
+  { key: 'quotations',     label: 'Quotations',        icon: FileText        },
+  { key: 'shop_floor',     label: 'Karigar & Stock',   icon: Scissors        },
   { key: 'expenses',       label: 'Factory Expenses',  icon: Zap             },
+  { key: 'order_profit',   label: 'Order Profit',      icon: TrendingUp      },
   { key: 'payments',       label: 'Payments & Due',    icon: CreditCard      },
   { key: 'customers',      label: 'Customers',         icon: Users           },
   { key: 'monthly_ledger', label: 'All Ledger',        icon: FileSpreadsheet },
   { key: 'ledger',         label: 'Party Ledger',      icon: BookOpen        },
-  { key: 'reports',        label: 'Reports',           icon: BarChart3       },
+  { key: 'reports',        label: 'Reports & GSTR-1',  icon: BarChart3       },
 ];
 const NAV_DSG: NavItem[] = [
   { key: 'orders',         label: 'Bills',             icon: FileText        },
+  { key: 'quotations',     label: 'Quotations',        icon: FileText        },
   { key: 'expenses',       label: 'Factory Expenses',  icon: Zap             },
+  { key: 'order_profit',   label: 'Order Profit',      icon: TrendingUp      },
   { key: 'payments',       label: 'Payments & Due',    icon: CreditCard      },
   { key: 'customers',      label: 'Customers',         icon: Users           },
   { key: 'monthly_ledger', label: 'All Ledger',        icon: FileSpreadsheet },
   { key: 'ledger',         label: 'Party Ledger',      icon: BookOpen        },
-  { key: 'reports',        label: 'Reports',           icon: BarChart3       },
+  { key: 'reports',        label: 'Reports & GSTR-1',  icon: BarChart3       },
 ];
 const NAV_PRT: NavItem[] = [
-  { key: 'orders',         label: 'Orders & Rates',    icon: ShoppingBag     },
+  { key: 'orders',         label: 'Orders & Challans', icon: ShoppingBag     },
+  { key: 'quotations',     label: 'Quotations',        icon: FileText        },
+  { key: 'shop_floor',     label: 'Roll & Ink Stock',  icon: Scissors        },
   { key: 'expenses',       label: 'Factory Expenses',  icon: Zap             },
+  { key: 'order_profit',   label: 'Order Profit',      icon: TrendingUp      },
   { key: 'payments',       label: 'Payments & Due',    icon: CreditCard      },
   { key: 'customers',      label: 'Customers',         icon: Users           },
   { key: 'monthly_ledger', label: 'All Ledger',        icon: FileSpreadsheet },
   { key: 'ledger',         label: 'Party Ledger',      icon: BookOpen        },
-  { key: 'reports',        label: 'Reports',           icon: BarChart3       },
+  { key: 'reports',        label: 'Reports & GSTR-1',  icon: BarChart3       },
 ];
 
 function getNav(mode: BusinessMode): NavItem[] {
@@ -216,9 +234,10 @@ const MODE_CONFIG: Record<BusinessMode, ModeTabConfig> = {
 };
 
 // ─── Manufacturer Orders Section ──────────────────────────────────────────────
-function MfgOrdersView({ store, onEdit, onView, onReceivePayment, onViewLedger, onNewOrder }: {
+function MfgOrdersView({ store, onEdit, onDuplicate, onView, onReceivePayment, onViewLedger, onNewOrder }: {
   store: ReturnType<typeof useOrderStore>;
   onEdit: (order: ManufacturerOrder) => void;
+  onDuplicate?: (order: ManufacturerOrder) => void;
   onView: (order: ManufacturerOrder) => void;
   onReceivePayment: (customerId: string) => void;
   onViewLedger?: (customerId: string) => void;
@@ -354,10 +373,19 @@ function MfgOrdersView({ store, onEdit, onView, onReceivePayment, onViewLedger, 
       <TransactionTable<ManufacturerOrder>
         columns={columns}
         rows={filteredOrders}
-        actions={['view','edit','payment','delete']}
+        actions={['view', 'quickPay', 'edit', 'duplicate', 'payment', 'delete']}
         onAction={(action, row) => {
           if (action === 'view') onView(row);
+          if (action === 'quickPay') {
+            if (confirm(`Mark ${row.orderNumber} (${fmt(row.outstanding)}) PAID in full via UPI?`)) {
+              store.dispatch({
+                type: 'QUICK_SETTLE_ORDER',
+                payload: { orderId: row.id, orderType: 'manufacturer', customerId: row.customerId, mode: 'upi' },
+              });
+            }
+          }
           if (action === 'edit') onEdit(row);
+          if (action === 'duplicate') onDuplicate?.(row);
           if (action === 'payment') onReceivePayment(row.customerId);
           if (action === 'delete') { if(confirm(`Delete ${row.orderNumber}?`)) store.dispatch({ type: 'DELETE_MFG_ORDER', payload: row.id }); }
         }}
@@ -499,9 +527,17 @@ function DesignerBillsView({ store, onReceivePayment, onView, onViewLedger, onNe
       <TransactionTable<DesignerBill>
         columns={columns}
         rows={filteredBills}
-        actions={['view','payment','delete']}
+        actions={['view', 'quickPay', 'payment', 'delete']}
         onAction={(action, row) => {
           if (action === 'view') onView?.(row);
+          if (action === 'quickPay') {
+            if (confirm(`Mark ${row.billNumber} (${fmt(row.outstanding)}) PAID in full via UPI?`)) {
+              store.dispatch({
+                type: 'QUICK_SETTLE_ORDER',
+                payload: { orderId: row.id, orderType: 'designer', customerId: row.customerId, mode: 'upi' },
+              });
+            }
+          }
           if (action === 'payment') onReceivePayment(row.customerId);
           if (action === 'delete') { if(confirm(`Delete ${row.billNumber}?`)) store.dispatch({ type: 'DELETE_DESIGNER_BILL', payload: row.id }); }
         }}
@@ -536,6 +572,7 @@ export default function OrderManagement() {
   // Modal states
   const [showMfgForm, setShowMfgForm] = useState(false);
   const [editOrder, setEditOrder] = useState<ManufacturerOrder | null>(null);
+  const [duplicateOrder, setDuplicateOrder] = useState<ManufacturerOrder | null>(null);
   const [jobSheetOrder, setJobSheetOrder] = useState<ManufacturerOrder | null>(null);
   const [viewingDesignerBill, setViewingDesignerBill] = useState<DesignerBill | null>(null);
   const [selectedLedgerCustomerId, setSelectedLedgerCustomerId] = useState<string | undefined>();
@@ -552,6 +589,32 @@ export default function OrderManagement() {
   const [subscription, setSubscription] = useState<UserSubscriptionState | null>(() => getSavedSubscription());
   const [showSubscriptionModal, setShowSubscriptionModal] = useState<boolean>(false);
   const [checkingAuth, setCheckingAuth] = useState<boolean>(true);
+  const [companyProfile, setCompanyProfile] = useState<CompanyProfile>(getCompanyProfile);
+  const [showCompanyProfileModal, setShowCompanyProfileModal] = useState(false);
+  const [studioHandoff, setStudioHandoff] = useState<StudioOrderPrefill | null>(null);
+  const [orderStudioPrefill, setOrderStudioPrefill] = useState<StudioOrderPrefill | null>(null);
+  const [printingStudioPrefill, setPrintingStudioPrefill] = useState<StudioOrderPrefill | null>(null);
+
+  React.useEffect(() => {
+    const syncCompany = () => setCompanyProfile(getCompanyProfile());
+    window.addEventListener('fn_company_profile_updated', syncCompany);
+    return () => window.removeEventListener('fn_company_profile_updated', syncCompany);
+  }, []);
+
+  React.useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('fromStudio') !== '1') return;
+      const raw = localStorage.getItem('fn_portal_prefill_job');
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as StudioOrderPrefill;
+      localStorage.removeItem('fn_portal_prefill_job');
+      setStudioHandoff(parsed);
+      if (window.history?.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    } catch {}
+  }, []);
 
   React.useEffect(() => {
     async function verifyUser() {
@@ -559,15 +622,26 @@ export default function OrderManagement() {
         const { data: { session } } = await supabase.auth.getSession();
         if (session?.user) {
           const wallet = await fetchUserWallet(session.user.id);
-          setCurrentUser((prev: any) => ({
-            ...(prev || {}),
+          const verifiedUser = {
             id: session.user.id,
-            email: session.user.email || prev?.email || '',
-            name: session.user.user_metadata?.full_name || prev?.name || 'User',
-            balance: typeof wallet?.balance === 'number' ? wallet.balance : (prev?.balance ?? 0)
-          }));
+            email: session.user.email || '',
+            name: session.user.user_metadata?.full_name || session.user.user_metadata?.name || wallet?.name || 'User',
+            balance: typeof wallet?.balance === 'number' ? wallet.balance : 0
+          };
+          setCurrentUser(verifiedUser);
+          try {
+            localStorage.setItem('fivenest_active_user', JSON.stringify(verifiedUser));
+          } catch {}
+          fetchCloudCompanyProfile().catch(() => {});
+        } else {
+          setCurrentUser(null);
+          try {
+            localStorage.removeItem('fivenest_active_user');
+          } catch {}
         }
-      } catch (e) {}
+      } catch (e) {
+        setCurrentUser(null);
+      }
       setCheckingAuth(false);
     }
     verifyUser();
@@ -608,9 +682,11 @@ export default function OrderManagement() {
     setShowExpenseModal(true);
   };
 
-  const openMfgOrder = (customerId?: string) => {
+  const openMfgOrder = (customerId?: string, prefill?: StudioOrderPrefill | null) => {
     setMfgPrefillCustomerId(customerId);
+    setOrderStudioPrefill(prefill || null);
     setEditOrder(null);
+    setDuplicateOrder(null);
     setShowMfgForm(true);
     if (businessMode !== 'manufacturer') { setBusinessMode('manufacturer'); setSubView('orders'); }
   };
@@ -626,7 +702,8 @@ export default function OrderManagement() {
     setShowPaymentDrawer(true);
   };
 
-  const openPrintingOrder = () => {
+  const openPrintingOrder = (prefill?: StudioOrderPrefill | null) => {
+    if (prefill) setPrintingStudioPrefill(prefill);
     setBusinessMode('printing');
     setSubView('orders');
   };
@@ -744,20 +821,76 @@ export default function OrderManagement() {
                 <span>Plans / Recharge</span>
               </button>
             )}
-            <QuickNewMenu
-              onMfgOrder={() => openMfgOrder()}
-              onDesignerBill={() => openDesignerBill()}
-              onPrintingOrder={openPrintingOrder}
-              onExpense={() => openExpenseModal()}
-              onPayment={() => openPayment()}
-              onCustomer={() => { setSubView('customers'); }}
-            />
-            <button className="p-2 rounded-xl border border-[#E8E4DE] hover:bg-[#FAF8F5] relative">
-              <Bell size={16} className="text-[#52525B]"/>
+            <button
+              type="button"
+              onClick={() => setShowCompanyProfileModal(true)}
+              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] bg-white hover:bg-[#FAF8F5] text-xs font-bold text-[#171717] transition-all cursor-pointer"
+              title="Edit Company GSTIN, Bank Details & UPI QR ID"
+            >
+              <Building2 size={13} className="text-[#E4572E]" />
+              <span>Business & UPI</span>
             </button>
+            {businessMode === 'all' && (
+              <QuickNewMenu
+                onMfgOrder={() => openMfgOrder()}
+                onDesignerBill={() => openDesignerBill()}
+                onPrintingOrder={() => openPrintingOrder()}
+                onExpense={() => openExpenseModal()}
+                onPayment={() => openPayment()}
+                onCustomer={() => { setSubView('customers'); }}
+              />
+            )}
           </div>
         </div>
       </header>
+
+      {studioHandoff && (
+        <div className="bg-gradient-to-r from-orange-50 via-amber-50 to-blue-50 border-b border-orange-200 px-6 py-3">
+          <div className="max-w-[1600px] mx-auto flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold text-[#171717]">
+              <span className="px-2 py-0.5 rounded-full bg-[#E4572E] text-white text-[10px] font-black uppercase tracking-wider">Studio Job</span>
+              <span>
+                {studioHandoff.customerName || 'Walk-in Client'}
+                {studioHandoff.orderNum ? ` • #${studioHandoff.orderNum}` : ''}
+                {studioHandoff.totalJerseys ? ` • ${studioHandoff.totalJerseys} pcs` : ''}
+                {studioHandoff.artworkSummary ? ` (${studioHandoff.artworkSummary})` : ''}
+              </span>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  const job = studioHandoff;
+                  setStudioHandoff(null);
+                  openMfgOrder(undefined, job);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-[#E4572E] text-white text-xs font-bold hover:bg-[#D4431B] shadow-xs cursor-pointer"
+              >
+                + Manufacturing Order
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const job = studioHandoff;
+                  setStudioHandoff(null);
+                  openPrintingOrder(job);
+                }}
+                className="px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 shadow-xs cursor-pointer"
+              >
+                + Printing Invoice
+              </button>
+              <button
+                type="button"
+                onClick={() => setStudioHandoff(null)}
+                className="p-1.5 rounded-lg text-[#52525B] hover:bg-white/70"
+                title="Dismiss"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── Business Mode Switcher ───────────────────────────────────────────── */}
       <div className="bg-white border-b border-[#E8E4DE]">
@@ -894,34 +1027,6 @@ export default function OrderManagement() {
                 </button>
               );
             })}
-          </div>
-
-          {/* Quick Action Button for current active mode */}
-          <div className="shrink-0 hidden sm:flex items-center gap-2">
-            {businessMode === 'manufacturer' && (
-              <button
-                onClick={() => openMfgOrder()}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#E4572E] text-white text-xs font-bold hover:bg-[#D4431B] shadow-2xs cursor-pointer"
-              >
-                <Plus size={14} /> New MFG Order
-              </button>
-            )}
-            {businessMode === 'designer' && (
-              <button
-                onClick={() => openDesignerBill()}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-600 text-white text-xs font-bold hover:bg-purple-700 shadow-2xs cursor-pointer"
-              >
-                <Plus size={14} /> New Designer Bill
-              </button>
-            )}
-            {businessMode === 'printing' && (
-              <button
-                onClick={() => openPrintingOrder()}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 shadow-2xs cursor-pointer"
-              >
-                <Plus size={14} /> New Printing Order
-              </button>
-            )}
           </div>
         </div>
       </div>
@@ -1190,7 +1295,7 @@ export default function OrderManagement() {
               {/* Orders sub-view */}
               {subView === 'orders' && (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
                     <h2 className="text-xl font-black text-[#171717]">
                       {businessMode === 'manufacturer' ? 'Manufacturing Orders' :
                        businessMode === 'designer' ? 'Designer Bills' :
@@ -1198,25 +1303,26 @@ export default function OrderManagement() {
                     </h2>
                     {businessMode === 'manufacturer' && (
                       <button onClick={() => openMfgOrder()}
-                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#E4572E] text-white text-sm font-bold hover:bg-[#D4431B] shadow-sm">
-                        <Plus size={16}/> New Order
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-gradient-to-r from-[#FF6B35] to-[#E4572E] text-white text-sm font-bold hover:shadow-md transition-all shadow-sm cursor-pointer">
+                        <Plus size={16}/> New Manufacturing Order
                       </button>
                     )}
                     {businessMode === 'designer' && (
                       <button onClick={() => openDesignerBill()}
-                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 text-white text-sm font-bold hover:bg-purple-700 shadow-sm">
-                        <Plus size={16}/> New Bill
+                        className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-purple-600 text-white text-sm font-bold hover:bg-purple-700 transition-all shadow-sm cursor-pointer">
+                        <Plus size={16}/> New Designer Bill
                       </button>
                     )}
                   </div>
                   {(businessMode === 'manufacturer' || businessMode === 'all') && (
                     <MfgOrdersView
                       store={store}
-                      onEdit={order => { setEditOrder(order); setShowMfgForm(true); }}
+                      onEdit={order => { setDuplicateOrder(null); setEditOrder(order); setShowMfgForm(true); }}
+                      onDuplicate={order => { setEditOrder(null); setDuplicateOrder(order); setShowMfgForm(true); }}
                       onView={order => setJobSheetOrder(order)}
                       onReceivePayment={openPayment}
                       onViewLedger={openCustomerLedger}
-                      onNewOrder={() => openMfgOrder()}
+                      onNewOrder={businessMode === 'all' ? () => openMfgOrder() : undefined}
                     />
                   )}
                   {(businessMode === 'designer' || businessMode === 'all') && (
@@ -1225,7 +1331,7 @@ export default function OrderManagement() {
                       onReceivePayment={openPayment}
                       onView={bill => setViewingDesignerBill(bill)}
                       onViewLedger={openCustomerLedger}
-                      onNewBill={() => openDesignerBill()}
+                      onNewBill={businessMode === 'all' ? () => openDesignerBill() : undefined}
                     />
                   )}
                   {businessMode === 'printing' && (
@@ -1233,6 +1339,8 @@ export default function OrderManagement() {
                       store={store}
                       onReceivePayment={openPayment}
                       onViewCustomerLedger={openCustomerLedger}
+                      studioPrefill={printingStudioPrefill}
+                      onClearStudioPrefill={() => setPrintingStudioPrefill(null)}
                     />
                   )}
                 </div>
@@ -1262,6 +1370,7 @@ export default function OrderManagement() {
                     store={store}
                     onNewExpense={() => openExpenseModal()}
                     onEditExpense={(exp) => openExpenseModal(exp)}
+                    onOpenOrderProfit={() => setSubView('order_profit')}
                   />
                 </div>
               )}
@@ -1350,6 +1459,45 @@ export default function OrderManagement() {
                 </div>
               )}
 
+              {/* Quotations & Estimates sub-view */}
+              {subView === 'quotations' && (
+                <QuotationsView
+                  store={store}
+                  onConvertQuotation={(quo) => {
+                    const cust = store.state.customers.find(c => c.id === quo.customerId);
+                    const totalQty = quo.items.reduce((s, i) => s + i.totalQty, 0);
+                    const summary = quo.items.map(i => `${i.product} (${i.totalQty})`).join(', ');
+                    if (quo.businessType === 'manufacturer') {
+                      setDuplicateOrder(null);
+                      openMfgOrder(quo.customerId, {
+                        customerName: cust?.businessName || cust?.name,
+                        whatsapp: cust?.whatsapp || cust?.phone,
+                        totalJerseys: totalQty,
+                        artworkSummary: summary,
+                      });
+                    } else {
+                      openPrintingOrder({
+                        customerName: cust?.businessName || cust?.name,
+                        whatsapp: cust?.whatsapp || cust?.phone,
+                        totalJerseys: totalQty,
+                        artworkSummary: summary,
+                      });
+                    }
+                    showToast(`Converted ${quo.quotationNumber} — review details & save!`);
+                  }}
+                />
+              )}
+
+              {/* Shop Floor sub-view (Karigar Piece-Rate Ledger & Raw Stock) */}
+              {subView === 'shop_floor' && (
+                <ProductionFloorView store={store} />
+              )}
+
+              {/* Individual Order Profit sub-view (Monthly % Expenses + Fabric & Stitching Costing) */}
+              {subView === 'order_profit' && (
+                <OrderProfitView store={store} businessMode={businessMode} />
+              )}
+
               {/* Mobile nav (bottom) */}
               <div className="lg:hidden fixed bottom-0 left-0 right-0 bg-white border-t border-[#E8E4DE] flex items-center overflow-x-auto z-20 px-2 py-1.5 shadow-lg">
                 <Link
@@ -1383,9 +1531,11 @@ export default function OrderManagement() {
           <OrderForm
             store={store}
             editOrder={editOrder}
+            duplicateOrder={duplicateOrder}
             prefillCustomerId={mfgPrefillCustomerId}
-            onClose={() => { setShowMfgForm(false); setEditOrder(null); setMfgPrefillCustomerId(undefined); }}
-            onSaved={() => { setShowMfgForm(false); setEditOrder(null); setMfgPrefillCustomerId(undefined); showToast('Manufacturing order saved!'); }}
+            studioPrefill={orderStudioPrefill}
+            onClose={() => { setShowMfgForm(false); setEditOrder(null); setDuplicateOrder(null); setMfgPrefillCustomerId(undefined); setOrderStudioPrefill(null); }}
+            onSaved={() => { setShowMfgForm(false); setEditOrder(null); setDuplicateOrder(null); setMfgPrefillCustomerId(undefined); setOrderStudioPrefill(null); showToast('Manufacturing order saved!'); }}
           />
         )}
         {showDesignerForm && (
@@ -1441,6 +1591,17 @@ export default function OrderManagement() {
         )}
         {toast && <Toast message={toast} onClose={() => setToast(null)}/>}
       </AnimatePresence>
+
+      <CompanyProfileModal
+        isOpen={showCompanyProfileModal}
+        onClose={() => setShowCompanyProfileModal(false)}
+        profile={companyProfile}
+        onSave={(updated) => {
+          saveCompanyProfile(updated);
+          setCompanyProfile(updated);
+          showToast('Business, GST & UPI details synced across invoices!');
+        }}
+      />
 
       <SubscriptionModal
         isOpen={showSubscriptionModal}

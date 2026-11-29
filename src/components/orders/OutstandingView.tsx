@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { AlertCircle, Clock, AlertOctagon, CheckCircle, MessageSquare, BookOpen } from 'lucide-react';
+import { AlertCircle, Clock, AlertOctagon, CheckCircle, MessageSquare, BookOpen, Copy, Check } from 'lucide-react';
 import {
   useOrderStore, BusinessType, fmt, STATUS_COLORS, STATUS_LABELS
 } from '../../hooks/useOrderStore';
+import { getCompanyProfile } from '../../lib/companyProfile';
 
 const cn = (...c: (string|undefined|boolean)[]) => c.filter(Boolean).join(' ');
 
@@ -57,7 +58,9 @@ const TYPE_BADGE: Record<BusinessType, string> = {
 
 export default function OutstandingView({ store, mode, onReceivePayment, onViewLedger }: Props) {
   const [tab, setTab] = useState<OutstandingTab>('all');
+  const [selectedBucket, setSelectedBucket] = useState<AgingBucket | 'all'>('all');
   const [customerFilter, setCustomerFilter] = useState('');
+  const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
 
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -107,6 +110,7 @@ export default function OutstandingView({ store, mode, onReceivePayment, onViewL
   const filtered = useMemo(() => {
     let rows = allRows;
     if (mode !== 'all') rows = rows.filter(r => r.serviceType === mode);
+    if (selectedBucket !== 'all') rows = rows.filter(r => r.bucket === selectedBucket);
     if (customerFilter) rows = rows.filter(r => r.customerName.toLowerCase().includes(customerFilter.toLowerCase()));
     if (tab === 'all') return rows;
     if (tab === 'overdue') return rows.filter(r => r.daysOverdue > 0);
@@ -116,7 +120,7 @@ export default function OutstandingView({ store, mode, onReceivePayment, onViewL
       return rows.filter(r => r.dueDate && r.dueDate <= nextWeek.toISOString().slice(0, 10) && r.dueDate >= today.toISOString().slice(0, 10));
     }
     return rows.filter(r => r.serviceType === tab);
-  }, [allRows, tab, mode, customerFilter, today]);
+  }, [allRows, tab, mode, selectedBucket, customerFilter, today]);
 
   // Aging totals
   const aging = useMemo(() => {
@@ -132,11 +136,47 @@ export default function OutstandingView({ store, mode, onReceivePayment, onViewL
 
   const totalOutstanding = filtered.reduce((s, r) => s + r.outstanding, 0);
 
+  const buildReminderText = (row: OutstandingRow) => {
+    const cust = store.state.customers.find(c => c.id === row.customerId);
+    const company = getCompanyProfile();
+    const partyName = cust?.businessName || cust?.name || row.customerName;
+    const dueStatus =
+      row.daysOverdue > 0
+        ? `overdue by *${row.daysOverdue} day${row.daysOverdue > 1 ? 's' : ''}*`
+        : row.daysOverdue === 0
+          ? 'due *today*'
+          : `due in *${Math.abs(row.daysOverdue)} day${Math.abs(row.daysOverdue) > 1 ? 's' : ''}*`;
+    const upiLine = company.upiId ? `\n💳 *UPI ID:* ${company.upiId}` : '';
+    const phoneLine = company.phone ? `\n📞 Queries: ${company.phone}` : '';
+    return (
+      `Dear *${partyName}*,\n\n` +
+      `Gentle payment reminder for *${row.serviceType.toUpperCase()}* Invoice *#${row.orderNumber}*:\n` +
+      `• Bill Total: ${fmt(row.total)}\n` +
+      `• Balance Due: *${fmt(row.outstanding)}* (${dueStatus})` +
+      upiLine +
+      phoneLine +
+      `\n\nPlease share the payment screenshot once settled. Thank you!\n— *${company.companyName}*`
+    );
+  };
+
   const sendReminder = (row: OutstandingRow) => {
     const cust = store.state.customers.find(c => c.id === row.customerId);
     if (!cust) return;
-    const msg = `Dear ${cust.name}, your payment of ${fmt(row.outstanding)} for order ${row.orderNumber} is ${row.daysOverdue > 0 ? 'overdue' : 'due soon'}. Please settle at the earliest. — FiveNest`;
-    window.open(`https://wa.me/91${cust.whatsapp || cust.phone}?text=${encodeURIComponent(msg)}`, '_blank');
+    const msg = buildReminderText(row);
+    const cleanPhone = (cust.whatsapp || cust.phone || '').replace(/[^0-9]/g, '');
+    const target = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
+    const url = target
+      ? `https://wa.me/${target}?text=${encodeURIComponent(msg)}`
+      : `https://wa.me/?text=${encodeURIComponent(msg)}`;
+    window.open(url, '_blank');
+  };
+
+  const copyReminder = async (row: OutstandingRow) => {
+    try {
+      await navigator.clipboard.writeText(buildReminderText(row));
+      setCopiedRowId(row.id);
+      setTimeout(() => setCopiedRowId((prev) => (prev === row.id ? null : prev)), 2000);
+    } catch {}
   };
 
   const TABS: Array<{ key: OutstandingTab; label: string }> = [
@@ -151,16 +191,31 @@ export default function OutstandingView({ store, mode, onReceivePayment, onViewL
 
   return (
     <div className="space-y-4">
-      {/* Aging summary cards */}
-      <div className="grid grid-cols-5 gap-3">
+      {/* Aging summary cards (clickable filters) */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
         {(Object.entries(BUCKET_CONFIG) as Array<[AgingBucket, typeof BUCKET_CONFIG[AgingBucket]]>).map(([key, cfg]) => {
           const data = aging[key];
+          const isSelected = selectedBucket === key;
           return (
-            <div key={key} className={cn('rounded-xl border p-4', cfg.bg, cfg.border)}>
-              <p className={cn('text-[11px] font-bold uppercase tracking-wider', cfg.text)}>{cfg.label}</p>
+            <button
+              key={key}
+              type="button"
+              onClick={() => setSelectedBucket(isSelected ? 'all' : key)}
+              className={cn(
+                'rounded-xl border p-4 text-left transition-all cursor-pointer',
+                cfg.bg,
+                cfg.border,
+                isSelected ? 'ring-2 ring-[#E4572E] shadow-sm' : 'hover:opacity-90'
+              )}
+              title={isSelected ? 'Click to show all aging buckets' : `Filter invoices in ${cfg.label}`}
+            >
+              <div className="flex items-center justify-between">
+                <p className={cn('text-[11px] font-bold uppercase tracking-wider', cfg.text)}>{cfg.label}</p>
+                {isSelected && <span className="text-[9px] font-black px-1.5 py-0.5 rounded bg-white/80 text-[#E4572E]">ACTIVE</span>}
+              </div>
               <p className={cn('text-xl font-black mt-1', cfg.text)}>{fmt(data.total)}</p>
               <p className={cn('text-[10px]', cfg.text)}>{data.count} invoice{data.count !== 1 ? 's' : ''}</p>
-            </div>
+            </button>
           );
         })}
       </div>
@@ -262,8 +317,20 @@ export default function OutstandingView({ store, mode, onReceivePayment, onViewL
                         className="p-1.5 rounded-lg hover:bg-emerald-50 text-emerald-600 transition-colors">
                         <CheckCircle size={15}/>
                       </button>
-                      <button onClick={() => sendReminder(row)} title="Send Reminder via WhatsApp"
-                        className="p-1.5 rounded-lg hover:bg-amber-50 text-amber-600 transition-colors">
+                      <button
+                        type="button"
+                        onClick={() => copyReminder(row)}
+                        title="Copy payment reminder text"
+                        className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-600 transition-colors"
+                      >
+                        {copiedRowId === row.id ? <Check size={15} className="text-emerald-600" /> : <Copy size={15} />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => sendReminder(row)}
+                        title="Send Reminder via WhatsApp (includes UPI ID)"
+                        className="p-1.5 rounded-lg hover:bg-amber-50 text-amber-600 transition-colors"
+                      >
                         <MessageSquare size={15}/>
                       </button>
                     </div>

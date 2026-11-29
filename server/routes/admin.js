@@ -1,22 +1,20 @@
 import express from "express";
 import Razorpay from "razorpay";
 import dotenv from "dotenv";
+import { requireOwner, OWNER_EMAIL, logAdminAudit } from "../middleware/auth.js";
 
 dotenv.config();
 
 const router = express.Router();
 
 export const ADMIN_EMAILS = [
-  "fivenest.india@gmail.com",
-  "vilesh332.1@gmail.com",
-  "wavredeepika9@gmail.com"
+  OWNER_EMAIL
 ];
 
-// Helper to check if email is an authorized admin
+// Helper to check if email is the exclusive authorized owner
 export const isAuthorizedAdmin = (email) => {
   if (!email) return false;
-  const clean = email.toLowerCase().trim();
-  return ADMIN_EMAILS.some(admin => admin.toLowerCase().trim() === clean);
+  return email.toLowerCase().trim() === OWNER_EMAIL;
 };
 
 // Razorpay instance
@@ -29,17 +27,14 @@ const getRazorpayInstance = () => {
 
 /**
  * @route POST /api/admin/auth-check
- * @desc Verify if an email is authorized to access the Admin Design Dashboard
+ * @desc Verify via Supabase JWT if the caller is the exclusive owner (fivenest.india@gmail.com)
  */
-router.post("/auth-check", (req, res) => {
-  const { email } = req.body;
-  if (!email || !isAuthorizedAdmin(email)) {
-    return res.status(403).json({ authorized: false, error: "Access denied. Not an authorized admin account." });
-  }
+router.post("/auth-check", requireOwner, (req, res) => {
+  const email = (req.user.email || "").toLowerCase().trim();
   return res.status(200).json({
     authorized: true,
-    email: email.toLowerCase().trim(),
-    isMainOwner: email.toLowerCase().trim() === "fivenest.india@gmail.com"
+    email,
+    isMainOwner: email === OWNER_EMAIL
   });
 });
 
@@ -47,11 +42,7 @@ router.post("/auth-check", (req, res) => {
  * @route GET /api/admin/live-payments
  * @desc Fetch all real/live payments directly from Razorpay API
  */
-router.get("/live-payments", async (req, res) => {
-  const requesterEmail = req.query.adminEmail || req.headers["x-admin-email"];
-  if (!requesterEmail || !isAuthorizedAdmin(requesterEmail)) {
-    return res.status(403).json({ error: "Access denied. Admin authorization required." });
-  }
+router.get("/live-payments", requireOwner, async (req, res) => {
 
   try {
     const razorpay = getRazorpayInstance();
@@ -103,11 +94,7 @@ router.get("/live-payments", async (req, res) => {
  * @route GET /api/admin/users-wallets
  * @desc Fetch all users, profiles, and wallet balances using Supabase Admin (bypasses RLS)
  */
-router.get("/users-wallets", async (req, res) => {
-  const requesterEmail = req.query.adminEmail || req.headers["x-admin-email"];
-  if (!requesterEmail || !isAuthorizedAdmin(requesterEmail)) {
-    return res.status(403).json({ error: "Access denied. Admin authorization required." });
-  }
+router.get("/users-wallets", requireOwner, async (req, res) => {
 
   try {
     const { supabaseAdmin } = await import("../config/supabase.js");
@@ -198,11 +185,7 @@ router.get("/users-wallets", async (req, res) => {
  * @route GET /api/admin/ledger
  * @desc Fetch all credit and deduction transactions using Supabase Admin
  */
-router.get("/ledger", async (req, res) => {
-  const requesterEmail = req.query.adminEmail || req.headers["x-admin-email"];
-  if (!requesterEmail || !isAuthorizedAdmin(requesterEmail)) {
-    return res.status(403).json({ error: "Access denied. Admin authorization required." });
-  }
+router.get("/ledger", requireOwner, async (req, res) => {
 
   try {
     const { supabaseAdmin } = await import("../config/supabase.js");
@@ -231,15 +214,19 @@ router.get("/ledger", async (req, res) => {
  * @route POST /api/admin/adjust-wallet
  * @desc Adjust or set any user's wallet balance directly
  */
-router.post("/adjust-wallet", async (req, res) => {
-  const { adminEmail, targetUserId, targetEmail, newBalance, adjustment, note } = req.body;
-
-  if (!adminEmail || !isAuthorizedAdmin(adminEmail)) {
-    return res.status(403).json({ error: "Access denied. Only authorized admins can modify wallets." });
-  }
+router.post("/adjust-wallet", requireOwner, async (req, res) => {
+  const adminEmail = (req.user.email || OWNER_EMAIL).toLowerCase().trim();
+  const { targetUserId, targetEmail, newBalance, adjustment, note } = req.body;
 
   if (!targetUserId && !targetEmail) {
     return res.status(400).json({ error: "Target user ID or email is required." });
+  }
+
+  if (newBalance !== undefined && (typeof newBalance !== "number" || !Number.isFinite(newBalance) || newBalance < 0 || newBalance > 1000000)) {
+    return res.status(400).json({ error: "Invalid newBalance amount." });
+  }
+  if (adjustment !== undefined && (typeof adjustment !== "number" || !Number.isFinite(adjustment) || Math.abs(adjustment) > 1000000)) {
+    return res.status(400).json({ error: "Invalid adjustment amount." });
   }
 
   try {
@@ -310,6 +297,12 @@ router.post("/adjust-wallet", async (req, res) => {
       created_at: new Date().toISOString()
     });
 
+    await logAdminAudit(req, "adjust_wallet", targetEmail || resolvedUserId, {
+      newBalance: finalBalance,
+      adjustment,
+      note: auditDesc
+    });
+
     return res.status(200).json({
       success: true,
       message: `Wallet for user ${targetEmail || resolvedUserId} successfully updated to ₹${finalBalance.toFixed(2)}`,
@@ -326,12 +319,7 @@ router.post("/adjust-wallet", async (req, res) => {
  * @route POST /api/admin/wipe-test-wallets
  * @desc Reset all non-admin wallets to ₹0.00 while preserving main admin account
  */
-router.post("/wipe-test-wallets", async (req, res) => {
-  const { adminEmail } = req.body;
-
-  if (!adminEmail || adminEmail.toLowerCase().trim() !== "fivenest.india@gmail.com") {
-    return res.status(403).json({ error: "Access denied. Only the main owner account (fivenest.india@gmail.com) can trigger bulk test balance resets." });
-  }
+router.post("/wipe-test-wallets", requireOwner, async (req, res) => {
 
   try {
     const { supabaseAdmin } = await import("../config/supabase.js");
@@ -339,9 +327,9 @@ router.post("/wipe-test-wallets", async (req, res) => {
       return res.status(500).json({ error: "Supabase Admin client not configured." });
     }
 
-    // Get main admin user id to exclude
+    // Get main owner user id to exclude
     const { data: authList } = await supabaseAdmin.auth.admin.listUsers();
-    const mainUser = authList?.users?.find(u => u.email?.toLowerCase().trim() === "fivenest.india@gmail.com");
+    const mainUser = authList?.users?.find(u => u.email?.toLowerCase().trim() === OWNER_EMAIL);
     const mainUserId = mainUser?.id;
 
     if (mainUserId) {
@@ -362,10 +350,65 @@ router.post("/wipe-test-wallets", async (req, res) => {
         .neq("user_id", mainUserId);
     }
 
+    await logAdminAudit(req, "wipe_test_wallets", "all_non_owner_accounts", {
+      preservedOwnerId: mainUserId || null
+    });
+
     return res.status(200).json({ success: true, message: "All non-admin test balances successfully reset to ₹0.00." });
   } catch (error) {
     console.error("Bulk wipe error:", error);
     return res.status(500).json({ error: error.message || "Bulk wipe failed." });
+  }
+});
+
+/**
+ * @route GET /api/admin/audit-logs
+ * @desc Retrieve privileged owner audit trail across devices
+ */
+router.get("/audit-logs", requireOwner, async (req, res) => {
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: "Supabase Admin client not configured." });
+    }
+
+    // 1. Try dedicated admin_audit_logs table
+    const { data, error } = await supabaseAdmin
+      .from("admin_audit_logs")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(100);
+
+    if (!error && Array.isArray(data)) {
+      return res.status(200).json({ success: true, source: "admin_audit_logs", logs: data });
+    }
+
+    // 2. Fallback to plugin_usage_logs if table not yet migrated
+    const { data: logRows, error: fallbackErr } = await supabaseAdmin
+      .from("plugin_usage_logs")
+      .select("id, action, details, created_at")
+      .eq("plugin_type", "admin_audit_log")
+      .order("created_at", { ascending: false })
+      .limit(100);
+
+    if (!fallbackErr && Array.isArray(logRows)) {
+      const normalized = logRows.map(row => ({
+        id: row.id,
+        action: row.action,
+        actor_email: row.details?.actor_email || OWNER_EMAIL,
+        target: row.details?.target || "",
+        details: row.details?.details || {},
+        ip_address: row.details?.ip_address || "",
+        user_agent: row.details?.user_agent || "",
+        created_at: row.details?.created_at || row.created_at
+      }));
+      return res.status(200).json({ success: true, source: "plugin_usage_logs", logs: normalized });
+    }
+
+    return res.status(200).json({ success: true, logs: [] });
+  } catch (error) {
+    console.error("Admin audit logs fetch error:", error);
+    return res.status(500).json({ error: error.message || "Failed to fetch audit logs." });
   }
 });
 

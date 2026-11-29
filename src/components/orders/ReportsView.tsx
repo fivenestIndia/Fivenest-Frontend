@@ -1,6 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { Download, Printer, TrendingUp, Users, IndianRupee, FileSpreadsheet, BarChart2 } from 'lucide-react';
 import { useOrderStore, getCustomerSummary, fmt } from '../../hooks/useOrderStore';
+import { getCompanyProfile } from '../../lib/companyProfile';
 import MonthlyAllLedgerView from './MonthlyAllLedgerView';
 
 interface Props {
@@ -94,6 +95,57 @@ export default function ReportsView({ store }: Props) {
     URL.revokeObjectURL(url);
   };
 
+  const handleExportGSTR1 = () => {
+    const company = getCompanyProfile();
+    const companyState = (company.state || '').toLowerCase().trim();
+    const header = [
+      'Invoice Number', 'Date', 'Department', 'Party Name', 'Party GSTIN', 'Place of Supply',
+      'HSN/SAC', 'Taxable Value', 'GST Rate (%)', 'CGST (₹)', 'SGST (₹)', 'IGST (₹)', 'Invoice Value (₹)'
+    ];
+    const rows: string[][] = [header];
+
+    const pushRow = (
+      num: string, date: string, dept: string, customerId: string,
+      sac: string, taxable: number, gstPct: number, gstAmt: number, total: number, taxMode?: 'auto' | 'intra' | 'inter'
+    ) => {
+      const cust = store.state.customers.find(c => c.id === customerId);
+      const intra =
+        taxMode === 'intra' ? true
+          : taxMode === 'inter' ? false
+            : !cust?.state || !companyState || cust.state.toLowerCase().trim() === companyState;
+      const cgst = intra ? gstAmt / 2 : 0;
+      const sgst = intra ? gstAmt / 2 : 0;
+      const igst = intra ? 0 : gstAmt;
+      rows.push([
+        num, date, dept, cust?.businessName || cust?.name || 'Walk-in', cust?.gstin || 'UNREGISTERED',
+        cust?.state || company.state || '', sac, taxable.toFixed(2), String(gstPct || 0),
+        cgst.toFixed(2), sgst.toFixed(2), igst.toFixed(2), total.toFixed(2),
+      ]);
+    };
+
+    store.state.printingOrders.forEach(o => {
+      const taxable = Math.max(0, o.subtotal + (o.additionalCharges || 0) - (o.discount || 0) - (o.creditNoteAmount || 0));
+      pushRow(o.orderNumber, o.date, 'Printing', o.customerId, o.sacCode || '998821', taxable, o.gstPct, o.gstAmount, o.grandTotal, o.taxMode);
+    });
+    store.state.manufacturerOrders.forEach(o => {
+      const taxable = Math.max(0, o.grandTotal - (o.gstAmount || 0));
+      pushRow(o.orderNumber, o.orderDate, 'Manufacturing', o.customerId, '6109', taxable, o.gstPct || 0, o.gstAmount || 0, o.grandTotal);
+    });
+    store.state.designerBills.forEach(b => {
+      const taxable = Math.max(0, b.grandTotal - (b.gstAmount || 0));
+      pushRow(b.billNumber, b.date, 'Design', b.customerId, '9983', taxable, b.gstPct || 0, b.gstAmount || 0, b.grandTotal);
+    });
+
+    const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `GSTR1-CA-Export-${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const KPI_CARDS = [
     { label: 'Total Customers', value: store.state.customers.length.toLocaleString(), icon: Users, color: 'text-blue-600', bg: 'bg-blue-50' },
     { label: 'Total Invoiced', value: fmt(totalInvoiced), icon: IndianRupee, color: 'text-violet-600', bg: 'bg-violet-50' },
@@ -133,18 +185,25 @@ export default function ReportsView({ store }: Props) {
           </button>
         </div>
 
-        {reportTab === 'analytics' && (
-          <div className="flex items-center gap-2 ml-auto">
-            <button onClick={handleExportCSV}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] text-xs font-semibold hover:bg-[#F5F3EF]">
-              <Download size={13}/> Export CSV
-            </button>
-            <button onClick={() => window.print()}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] text-xs font-semibold hover:bg-[#F5F3EF]">
-              <Printer size={13}/> Print
-            </button>
-          </div>
-        )}
+        <div className="flex items-center gap-2 ml-auto flex-wrap">
+          <button onClick={handleExportGSTR1}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-bold hover:bg-emerald-100"
+            title="Download CA-ready GSTR-1 invoice & GST breakup CSV">
+            <FileSpreadsheet size={13}/> Export GSTR-1 (CA)
+          </button>
+          {reportTab === 'analytics' && (
+            <>
+              <button onClick={handleExportCSV}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] text-xs font-semibold hover:bg-[#F5F3EF]">
+                <Download size={13}/> Export CSV
+              </button>
+              <button onClick={() => window.print()}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] text-xs font-semibold hover:bg-[#F5F3EF]">
+                <Printer size={13}/> Print
+              </button>
+            </>
+          )}
+        </div>
       </div>
 
       {reportTab === 'all_ledger' ? (

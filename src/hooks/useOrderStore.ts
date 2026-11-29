@@ -3,7 +3,7 @@
 // All types, actions, selectors, and derived calculations live here.
 // ─────────────────────────────────────────────────────────────────────────────
 
-import { useReducer, useEffect, useCallback } from 'react';
+import { useReducer, useEffect, useCallback, useRef } from 'react';
 import {
   syncProductionBillingToStore,
   saveDesignerBillToProduction,
@@ -37,6 +37,8 @@ export interface Customer {
   customerType: 'retailer' | 'wholesaler' | 'direct';
   openingBalance: number; // positive = they owe us
   openingBalanceDate: string;
+  creditLimit?: number;
+  creditDays?: number;
   notes: string;
   createdAt: string;
 }
@@ -132,6 +134,18 @@ export interface ManufacturerOrder {
   packaging?: boolean;
   specialInstructions?: string;
   referenceDesign?: string;
+  // Shop-floor costing, press recipe & dispatch tracking
+  linearMeters?: number;
+  pressTempC?: number;
+  dwellSec?: number;
+  fabricCost?: number;
+  stitchingCost?: number;
+  directCost?: number;
+  karigarId?: string;
+  stitchRatePerPc?: number;
+  batchDispatchedQty?: number;
+  rejectQty?: number;
+  creditNoteAmount?: number;
   // Pricing
   itemsTotal: number;
   printingCharges: number;
@@ -218,6 +232,7 @@ export interface PrintingGood {
   unit: string;
   category?: string;
   description?: string;
+  customerPrices?: Array<{ customerId: string; price: number }>;
   active: boolean;
   createdAt?: string;
 }
@@ -255,16 +270,101 @@ export interface PrintingOrder {
   artworkFile: string;
   artworkApproved: boolean;
   specialInstructions: string;
+  // Sublimation press recipe, costing & batch challan links
+  pressTempC?: number;
+  dwellSec?: number;
+  rollWidthIn?: number;
+  linearMeters?: number;
+  iccProfile?: string;
+  rejectQty?: number;
+  fabricCost?: number;
+  stitchingCost?: number;
+  directCost?: number;
+  batchDispatchedQty?: number;
+  creditNoteAmount?: number;
+  challanIds?: string[];
   subtotal: number;
   additionalCharges: number;
   discount: number;
   gstPct: number;
   gstAmount: number;
+  taxMode?: 'auto' | 'intra' | 'inter';
+  sacCode?: string;
   grandTotal: number;
   totalPaid: number;
   outstanding: number;
   notes: string;
   createdAt: string;
+}
+
+// ── Delivery Challan (Daily Job Lot -> Monthly Consolidated Invoice) ──────────
+export interface DeliveryChallanItem {
+  id: string;
+  goodId?: string;
+  name: string;
+  unit: string;
+  qty: number;
+  rate: number;
+}
+
+export interface DeliveryChallan {
+  id: string;
+  challanNumber: string;
+  customerId: string;
+  date: string;
+  lotName: string;
+  items: DeliveryChallanItem[];
+  totalQty: number;
+  estimatedAmount: number;
+  status: 'open' | 'invoiced' | 'cancelled';
+  convertedOrderId?: string;
+  notes: string;
+  createdAt: string;
+}
+
+// ── Karigar / Stitching & Press Worker Ledger ─────────────────────────────────
+export type KarigarRole = 'Stitching' | 'Heat Press' | 'Cutting' | 'Packing';
+
+export interface Karigar {
+  id: string;
+  name: string;
+  phone: string;
+  role: KarigarRole;
+  rateHalf: number;
+  rateFull: number;
+  notes?: string;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface KarigarWorkLog {
+  id: string;
+  karigarId: string;
+  orderId?: string;
+  orderNumber: string;
+  description: string;
+  qty: number;
+  rate: number;
+  totalWage: number;
+  paid: boolean;
+  date: string;
+  notes?: string;
+  createdAt: string;
+}
+
+// ── Sublimation Raw Material Stock (Paper Rolls, Ink, Polyester Fabric) ───────
+export type StockCategory = 'paper' | 'ink' | 'fabric' | 'other';
+
+export interface RawMaterialStock {
+  id: string;
+  name: string;
+  category: StockCategory;
+  unit: string;
+  currentStock: number;
+  minAlert: number;
+  unitCost: number;
+  rollWidthIn?: number;
+  updatedAt: string;
 }
 
 // ── Payment ───────────────────────────────────────────────────────────────────
@@ -401,6 +501,10 @@ export interface OrderStore {
   payments: Payment[];
   quotations: Quotation[];
   factoryExpenses: FactoryExpense[];
+  deliveryChallans?: DeliveryChallan[];
+  karigars?: Karigar[];
+  karigarLogs?: KarigarWorkLog[];
+  rawMaterials?: RawMaterialStock[];
   // counters for auto-numbering
   counters: {
     mfg: number;
@@ -409,6 +513,7 @@ export interface OrderStore {
     pay: number;
     quo: number;
     exp: number;
+    dc?: number;
   };
 }
 
@@ -435,6 +540,7 @@ export type Action =
   | { type: 'ADD_PRINTING_GOOD'; payload: Omit<PrintingGood, 'id' | 'createdAt'> }
   | { type: 'UPDATE_PRINTING_GOOD'; payload: PrintingGood }
   | { type: 'DELETE_PRINTING_GOOD'; payload: string }
+  | { type: 'SET_PRINTING_GOOD_CUSTOMER_PRICE'; payload: { goodId: string; customerId: string; price: number } }
   // Printing Orders
   | { type: 'ADD_PRINTING_ORDER'; payload: Omit<PrintingOrder, 'id' | 'orderNumber' | 'createdAt'> }
   | { type: 'UPDATE_PRINTING_ORDER'; payload: PrintingOrder }
@@ -442,10 +548,29 @@ export type Action =
   // Payments
   | { type: 'ADD_PAYMENT'; payload: Omit<Payment, 'id' | 'paymentNumber' | 'createdAt'> }
   | { type: 'DELETE_PAYMENT'; payload: string }
+  | { type: 'QUICK_SETTLE_ORDER'; payload: { orderId: string; orderType: BusinessType; customerId: string; mode: PaymentMode; notes?: string } }
+  // Delivery Challans (Monthly Batch Consolidation)
+  | { type: 'ADD_DELIVERY_CHALLAN'; payload: Omit<DeliveryChallan, 'id' | 'challanNumber' | 'createdAt'> }
+  | { type: 'UPDATE_DELIVERY_CHALLAN'; payload: DeliveryChallan }
+  | { type: 'DELETE_DELIVERY_CHALLAN'; payload: string }
+  | { type: 'CONVERT_CHALLANS_TO_PRINTING_ORDER'; payload: { challanIds: string[]; gstPct: number; taxMode?: 'auto' | 'intra' | 'inter'; sacCode?: string; serviceId?: string } }
+  // Karigars & Piece-Rate Logs
+  | { type: 'ADD_KARIGAR'; payload: Omit<Karigar, 'id' | 'createdAt'> }
+  | { type: 'UPDATE_KARIGAR'; payload: Karigar }
+  | { type: 'DELETE_KARIGAR'; payload: string }
+  | { type: 'ADD_KARIGAR_LOG'; payload: Omit<KarigarWorkLog, 'id' | 'createdAt'> }
+  | { type: 'TOGGLE_KARIGAR_LOG_PAID'; payload: { logId: string; postExpense?: boolean } }
+  | { type: 'DELETE_KARIGAR_LOG'; payload: string }
+  // Sublimation Raw Material Stock
+  | { type: 'ADD_RAW_MATERIAL'; payload: Omit<RawMaterialStock, 'id' | 'updatedAt'> }
+  | { type: 'ADJUST_RAW_MATERIAL'; payload: { id: string; delta: number; unitCost?: number; minAlert?: number } }
+  | { type: 'DELETE_RAW_MATERIAL'; payload: string }
   // Factory Expenses
   | { type: 'ADD_EXPENSE'; payload: Omit<FactoryExpense, 'id' | 'expenseNumber' | 'createdAt'> }
   | { type: 'UPDATE_EXPENSE'; payload: FactoryExpense }
   | { type: 'DELETE_EXPENSE'; payload: string }
+  // Individual Order Direct Costs (Fabric + Stitching + Paper/Print)
+  | { type: 'UPDATE_ORDER_COSTS'; payload: { orderId: string; orderType: 'manufacturer' | 'printing'; fabricCost: number; stitchingCost: number; directCost: number } }
   // Quotations
   | { type: 'ADD_QUOTATION'; payload: Omit<Quotation, 'id' | 'quotationNumber' | 'createdAt'> }
   | { type: 'UPDATE_QUOTATION'; payload: Quotation }
@@ -488,8 +613,10 @@ function applyAllocations(state: OrderStore): OrderStore {
   return {
     ...state,
     manufacturerOrders: state.manufacturerOrders.map(o => {
-      const paid = mfgPaid[o.id] ?? 0;
-      return { ...o, totalPaid: paid, outstanding: Math.max(0, o.grandTotal - paid), paymentStatus: calcPaymentStatus(o.grandTotal, paid, o.dueDate) };
+      const advSum = (o.advance1 || 0) + (o.advance2 || 0) + (o.advance3 || 0);
+      const paid = (mfgPaid[o.id] ?? 0) + advSum;
+      const out = Math.max(0, o.grandTotal - paid);
+      return { ...o, totalPaid: paid, outstanding: out, balanceAmount: out, paymentStatus: calcPaymentStatus(o.grandTotal, paid, o.dueDate) };
     }),
     designerBills: state.designerBills.map(b => {
       const paid = dsgPaid[b.id] ?? 0;
@@ -505,7 +632,7 @@ function applyAllocations(state: OrderStore): OrderStore {
 // ─────────────── INITIAL SEED DATA ───────────────────────────────────────────
 
 const SEED: OrderStore = {
-  counters: { mfg: 0, dsg: 0, prt: 0, pay: 0, quo: 0, exp: 0 },
+  counters: { mfg: 0, dsg: 0, prt: 0, pay: 0, quo: 0, exp: 0, dc: 0 },
   printingServices: [
     {
       id: 'svc-1', name: 'Sublimation Printing', pricingMethod: 'per_piece', baseRate: 45,
@@ -538,6 +665,14 @@ const SEED: OrderStore = {
   payments: [],
   quotations: [],
   factoryExpenses: [],
+  deliveryChallans: [],
+  karigars: [],
+  karigarLogs: [],
+  rawMaterials: [
+    { id: 'stk-paper-60', name: 'Sublimation Paper Roll 60" (90 GSM)', category: 'paper', unit: 'meters', currentStock: 200, minAlert: 50, unitCost: 22, rollWidthIn: 60, updatedAt: new Date().toISOString() },
+    { id: 'stk-ink-cmyk', name: 'Sublimation Ink Set (CMYK)', category: 'ink', unit: 'liters', currentStock: 8, minAlert: 2, unitCost: 1450, updatedAt: new Date().toISOString() },
+    { id: 'stk-fabric-nnet', name: 'N. Net Polyester White Fabric', category: 'fabric', unit: 'kg', currentStock: 100, minAlert: 25, unitCost: 310, updatedAt: new Date().toISOString() },
+  ],
 };
 
 // ─────────────── REDUCER ──────────────────────────────────────────────────────
@@ -782,6 +917,280 @@ function reducer(state: OrderStore, action: Action): OrderStore {
       break;
     }
 
+    // ── Individual Order Fabric, Stitching & Direct Costs ────────────────────
+    case 'UPDATE_ORDER_COSTS': {
+      const { orderId, orderType, fabricCost, stitchingCost, directCost } = action.payload;
+      if (orderType === 'manufacturer') {
+        next = {
+          ...state,
+          manufacturerOrders: state.manufacturerOrders.map(o =>
+            o.id === orderId
+              ? {
+                  ...o,
+                  fabricCost: Number(fabricCost) || 0,
+                  stitchingCost: Number(stitchingCost) || 0,
+                  directCost: Number(directCost) || 0,
+                  stitchRatePerPc: (o.totalQty || 0) > 0 ? Number(((Number(stitchingCost) || 0) / (o.totalQty || 1)).toFixed(2)) : o.stitchRatePerPc,
+                  updatedAt: now(),
+                }
+              : o
+          ),
+        };
+      } else {
+        next = {
+          ...state,
+          printingOrders: state.printingOrders.map(o =>
+            o.id === orderId
+              ? {
+                  ...o,
+                  fabricCost: Number(fabricCost) || 0,
+                  stitchingCost: Number(stitchingCost) || 0,
+                  directCost: Number(directCost) || 0,
+                }
+              : o
+          ),
+        };
+      }
+      break;
+    }
+
+    // ── Per-Customer Good Rate Memory ───────────────────────────────────────
+    case 'SET_PRINTING_GOOD_CUSTOMER_PRICE': {
+      const { goodId, customerId, price } = action.payload;
+      next = {
+        ...state,
+        printingGoods: (state.printingGoods || []).map(g => {
+          if (g.id !== goodId) return g;
+          const existing = (g.customerPrices || []).filter(cp => cp.customerId !== customerId);
+          return { ...g, customerPrices: [...existing, { customerId, price }] };
+        }),
+      };
+      break;
+    }
+
+    // ── 1-Click Quick Settle ("Mark Paid") ─────────────────────────────────
+    case 'QUICK_SETTLE_ORDER': {
+      const { orderId, orderType, customerId, mode, notes } = action.payload;
+      const targetOrder =
+        orderType === 'manufacturer'
+          ? state.manufacturerOrders.find(o => o.id === orderId)
+          : orderType === 'designer'
+            ? state.designerBills.find(b => b.id === orderId)
+            : state.printingOrders.find(o => o.id === orderId);
+      const due = Math.max(0, targetOrder?.outstanding ?? 0);
+      if (!targetOrder || due <= 0) return state;
+
+      const n = state.counters.pay + 1;
+      const payment: Payment = {
+        id: `pay-${uid()}`,
+        paymentNumber: `PAY-${pad(n)}`,
+        customerId,
+        date: now().slice(0, 10),
+        amount: due,
+        mode,
+        referenceNumber: 'QUICK-PAY',
+        notes: notes || `Quick settlement for ${(targetOrder as any).orderNumber || (targetOrder as any).billNumber || ''}`,
+        receivedBy: 'Admin',
+        allocations: [{ orderId, orderType, amount: due }],
+        createdAt: now(),
+      };
+      const withPay = { ...state, payments: [...state.payments, payment], counters: { ...state.counters, pay: n } };
+      next = applyAllocations(withPay);
+      if (orderType === 'designer') {
+        const bill = next.designerBills.find(b => b.id === orderId);
+        if (bill) updateProductionBillingPayment(bill.id, bill.totalPaid, bill.paymentStatus === 'paid');
+      }
+      break;
+    }
+
+    // ── Delivery Challans & Batch Invoice Consolidation ────────────────────
+    case 'ADD_DELIVERY_CHALLAN': {
+      const n = (state.counters.dc || 0) + 1;
+      const dc: DeliveryChallan = {
+        ...action.payload,
+        id: `dc-${uid()}`,
+        challanNumber: `DC-${year()}-${pad(n, 4)}`,
+        createdAt: now(),
+      };
+      next = {
+        ...state,
+        deliveryChallans: [dc, ...(state.deliveryChallans || [])],
+        counters: { ...state.counters, dc: n },
+      };
+      break;
+    }
+    case 'UPDATE_DELIVERY_CHALLAN': {
+      next = {
+        ...state,
+        deliveryChallans: (state.deliveryChallans || []).map(d => d.id === action.payload.id ? action.payload : d),
+      };
+      break;
+    }
+    case 'DELETE_DELIVERY_CHALLAN': {
+      next = {
+        ...state,
+        deliveryChallans: (state.deliveryChallans || []).filter(d => d.id !== action.payload),
+      };
+      break;
+    }
+    case 'CONVERT_CHALLANS_TO_PRINTING_ORDER': {
+      const { challanIds, gstPct, taxMode, sacCode, serviceId } = action.payload;
+      const selected = (state.deliveryChallans || []).filter(d => challanIds.includes(d.id) && d.status === 'open');
+      if (selected.length === 0) return state;
+      const customerId = selected[0].customerId;
+      const prtNum = state.counters.prt + 1;
+      const orderId = `prt-${uid()}`;
+
+      const lineItems: PrintingOrderLineItem[] = [];
+      for (const dc of selected) {
+        for (const item of dc.items) {
+          lineItems.push({
+            id: `li-${uid()}`,
+            goodId: item.goodId,
+            name: `${item.name} (${dc.challanNumber})`,
+            unit: item.unit || 'pc',
+            rate: item.rate,
+            qty: item.qty,
+            amount: Number((item.qty * item.rate).toFixed(2)),
+          });
+        }
+      }
+      const totalQty = lineItems.reduce((s, l) => s + l.qty, 0);
+      const subtotal = lineItems.reduce((s, l) => s + l.amount, 0);
+      const gstAmount = Number(((subtotal * gstPct) / 100).toFixed(2));
+      const grandTotal = Number((subtotal + gstAmount).toFixed(2));
+      const avgRate = totalQty > 0 ? Number((subtotal / totalQty).toFixed(2)) : 0;
+
+      const consolidatedOrder: PrintingOrder = {
+        id: orderId,
+        orderNumber: `PRT-${year()}-${pad(prtNum)}`,
+        customerId,
+        serviceId: serviceId || state.printingServices[0]?.id || '',
+        date: now().slice(0, 10),
+        requiredDate: now().slice(0, 10),
+        deliveryDate: now().slice(0, 10),
+        status: 'delivered',
+        paymentStatus: 'unpaid',
+        quantity: totalQty,
+        appliedRate: avgRate,
+        lineItems,
+        material: 'Polyester',
+        fabric: '',
+        color: '',
+        printArea: `Consolidated Challans (${selected.map(d => d.challanNumber).join(', ')})`,
+        artworkFile: selected.map(d => d.lotName).filter(Boolean).join(', '),
+        artworkApproved: true,
+        specialInstructions: `Consolidated from ${selected.length} Delivery Challan(s): ${selected.map(d => d.challanNumber).join(', ')}`,
+        challanIds: selected.map(d => d.id),
+        subtotal,
+        additionalCharges: 0,
+        discount: 0,
+        gstPct,
+        gstAmount,
+        taxMode: taxMode || 'auto',
+        sacCode: sacCode || '998821',
+        grandTotal,
+        totalPaid: 0,
+        outstanding: grandTotal,
+        notes: 'Monthly batch consolidated tax invoice',
+        createdAt: now(),
+      };
+
+      next = {
+        ...state,
+        printingOrders: [...state.printingOrders, consolidatedOrder],
+        deliveryChallans: (state.deliveryChallans || []).map(d =>
+          challanIds.includes(d.id) ? { ...d, status: 'invoiced' as const, convertedOrderId: orderId } : d
+        ),
+        counters: { ...state.counters, prt: prtNum },
+      };
+      break;
+    }
+
+    // ── Karigars & Piece-Rate Logs ─────────────────────────────────────────
+    case 'ADD_KARIGAR': {
+      const k: Karigar = { ...action.payload, id: `kar-${uid()}`, createdAt: now() };
+      next = { ...state, karigars: [...(state.karigars || []), k] };
+      break;
+    }
+    case 'UPDATE_KARIGAR': {
+      next = { ...state, karigars: (state.karigars || []).map(k => k.id === action.payload.id ? action.payload : k) };
+      break;
+    }
+    case 'DELETE_KARIGAR': {
+      next = { ...state, karigars: (state.karigars || []).filter(k => k.id !== action.payload) };
+      break;
+    }
+    case 'ADD_KARIGAR_LOG': {
+      const log: KarigarWorkLog = { ...action.payload, id: `klog-${uid()}`, createdAt: now() };
+      next = { ...state, karigarLogs: [log, ...(state.karigarLogs || [])] };
+      break;
+    }
+    case 'TOGGLE_KARIGAR_LOG_PAID': {
+      const targetLog = (state.karigarLogs || []).find(l => l.id === action.payload.logId);
+      if (!targetLog) return state;
+      const nowPaid = !targetLog.paid;
+      let nextExpenses = state.factoryExpenses || [];
+      let expCounter = state.counters.exp || 0;
+      if (nowPaid && action.payload.postExpense) {
+        const kar = (state.karigars || []).find(k => k.id === targetLog.karigarId);
+        expCounter += 1;
+        nextExpenses = [
+          {
+            id: `exp-${uid()}`,
+            expenseNumber: `EXP-${pad(expCounter, 4)}`,
+            title: `Karigar Wages — ${kar?.name || 'Worker'} (${targetLog.orderNumber || 'Job'})`,
+            category: 'salary',
+            amount: targetLog.totalWage,
+            date: now().slice(0, 10),
+            paymentMode: 'cash',
+            paidTo: kar?.name || 'Karigar',
+            notes: `${targetLog.qty} pcs × ₹${targetLog.rate}/pc • ${targetLog.description}`,
+            createdAt: now(),
+          },
+          ...nextExpenses,
+        ];
+      }
+      next = {
+        ...state,
+        karigarLogs: (state.karigarLogs || []).map(l => l.id === action.payload.logId ? { ...l, paid: nowPaid } : l),
+        factoryExpenses: nextExpenses,
+        counters: { ...state.counters, exp: expCounter },
+      };
+      break;
+    }
+    case 'DELETE_KARIGAR_LOG': {
+      next = { ...state, karigarLogs: (state.karigarLogs || []).filter(l => l.id !== action.payload) };
+      break;
+    }
+
+    // ── Sublimation Raw Material Stock ─────────────────────────────────────
+    case 'ADD_RAW_MATERIAL': {
+      const item: RawMaterialStock = { ...action.payload, id: `stk-${uid()}`, updatedAt: now() };
+      next = { ...state, rawMaterials: [...(state.rawMaterials || []), item] };
+      break;
+    }
+    case 'ADJUST_RAW_MATERIAL': {
+      next = {
+        ...state,
+        rawMaterials: (state.rawMaterials || []).map(s => {
+          if (s.id !== action.payload.id) return s;
+          return {
+            ...s,
+            currentStock: Math.max(0, Number((s.currentStock + action.payload.delta).toFixed(2))),
+            unitCost: action.payload.unitCost ?? s.unitCost,
+            minAlert: action.payload.minAlert ?? s.minAlert,
+            updatedAt: now(),
+          };
+        }),
+      };
+      break;
+    }
+    case 'DELETE_RAW_MATERIAL': {
+      next = { ...state, rawMaterials: (state.rawMaterials || []).filter(s => s.id !== action.payload) };
+      break;
+    }
+
     case 'LOAD_STATE':
       next = action.payload;
       break;
@@ -933,6 +1342,65 @@ export function getEffectivePrintingRate(svc: PrintingService, customerId: strin
   const slab = [...svc.slabs].sort((a, b) => b.minQty - a.minQty).find(s => qty >= s.minQty);
   if (slab) return slab.rate;
   return svc.baseRate;
+}
+
+/** Get effective price for a PrintingGood respecting customer-specific negotiated pricing */
+export function getEffectiveGoodPrice(good: PrintingGood, customerId?: string): { price: number; isCustom: boolean } {
+  if (customerId && good.customerPrices && good.customerPrices.length > 0) {
+    const match = good.customerPrices.find(cp => cp.customerId === customerId);
+    if (match) return { price: match.price, isCustom: true };
+  }
+  return { price: good.price, isCustom: false };
+}
+
+/** Evaluate customer credit limit & overdue alerts before raising a new order/bill */
+export function getCustomerCreditAlert(state: OrderStore, customerId?: string): {
+  outstanding: number;
+  overdueCount: number;
+  creditLimit: number;
+  overLimit: boolean;
+  message: string | null;
+} {
+  if (!customerId) return { outstanding: 0, overdueCount: 0, creditLimit: 0, overLimit: false, message: null };
+  const cust = state.customers.find(c => c.id === customerId);
+  if (!cust) return { outstanding: 0, overdueCount: 0, creditLimit: 0, overLimit: false, message: null };
+  const summary = getCustomerSummary(state, customerId);
+  const overdueCount =
+    state.manufacturerOrders.filter(o => o.customerId === customerId && o.paymentStatus === 'overdue').length +
+    state.designerBills.filter(b => b.customerId === customerId && b.paymentStatus === 'overdue').length +
+    state.printingOrders.filter(o => o.customerId === customerId && o.paymentStatus === 'overdue').length;
+
+  const creditLimit = Number(cust.creditLimit) || 0;
+  const overLimit = creditLimit > 0 && summary.outstanding > creditLimit;
+
+  if (overLimit && overdueCount > 0) {
+    return {
+      outstanding: summary.outstanding,
+      overdueCount,
+      creditLimit,
+      overLimit,
+      message: `Credit limit (${fmt(creditLimit)}) exceeded — Current Due: ${fmt(summary.outstanding)} (${overdueCount} overdue bill${overdueCount > 1 ? 's' : ''})`,
+    };
+  }
+  if (overLimit) {
+    return {
+      outstanding: summary.outstanding,
+      overdueCount,
+      creditLimit,
+      overLimit,
+      message: `Credit limit (${fmt(creditLimit)}) exceeded — Current Due: ${fmt(summary.outstanding)}`,
+    };
+  }
+  if (overdueCount > 0) {
+    return {
+      outstanding: summary.outstanding,
+      overdueCount,
+      creditLimit,
+      overLimit: false,
+      message: `${overdueCount} overdue invoice${overdueCount > 1 ? 's' : ''} (${fmt(summary.outstanding)} total outstanding)`,
+    };
+  }
+  return { outstanding: summary.outstanding, overdueCount: 0, creditLimit, overLimit: false, message: null };
 }
 
 /**
@@ -1130,6 +1598,209 @@ export function getMonthlyFinancialSummary(state: OrderStore, selectedMonth?: st
   };
 }
 
+// ─────────────── PER-ORDER MONTHLY EXPENSE ALLOCATION & PROFIT ──────────────────
+
+export interface OrderProfitRow {
+  id: string;
+  orderNumber: string;
+  orderType: BusinessType;
+  date: string;
+  monthKey: string;
+  customerId: string;
+  customerName: string;
+  summary: string;
+  qty: number;
+  status: string;
+  paymentStatus: PaymentStatus;
+  revenue: number;
+  fabricCost: number;
+  stitchingCost: number;
+  stitchRatePerPc?: number;
+  directCost: number;
+  totalDirectCost: number;
+  monthFactoryExpenses: number;
+  factorySharePct: number;
+  allocatedFactoryExpense: number;
+  totalCost: number;
+  netProfit: number;
+  profitMarginPct: number;
+}
+
+export interface MonthExpenseBucket {
+  monthKey: string;
+  totalExpenses: number;
+  totalRevenue: number;
+  orderCount: number;
+}
+
+/**
+ * Automatically divides each month's Total Factory Expenses across every active order
+ * of THAT same month only (%-wise by order value), and computes each individual
+ * order's true net profit after Fabric, Stitching, Other Direct Costs & Monthly Overhead Share.
+ */
+export function computeOrderProfitBreakdown(state: OrderStore): {
+  rows: OrderProfitRow[];
+  monthBuckets: Record<string, MonthExpenseBucket>;
+} {
+  const customersById = new Map((state.customers || []).map(c => [c.id, c]));
+
+  // 1. Sum Factory Expenses strictly per YYYY-MM month
+  const monthExpenseTotals: Record<string, number> = {};
+  for (const exp of state.factoryExpenses || []) {
+    const mk = (exp.date || exp.createdAt || '').slice(0, 7);
+    if (!mk) continue;
+    monthExpenseTotals[mk] = (monthExpenseTotals[mk] || 0) + (exp.amount || 0);
+  }
+
+  type RawOrder = Omit<OrderProfitRow, 'monthFactoryExpenses' | 'factorySharePct' | 'allocatedFactoryExpense' | 'totalCost' | 'netProfit' | 'profitMarginPct'>;
+  const rawOrders: RawOrder[] = [];
+
+  for (const o of state.manufacturerOrders || []) {
+    if (o.status === 'cancelled') continue;
+    const date = (o.orderDate || o.createdAt || '').slice(0, 10);
+    const monthKey = date.slice(0, 7);
+    const cust = customersById.get(o.customerId);
+    const qty = o.totalQty || (o.items ? o.items.reduce((s, i) => s + (i.totalQty || 0), 0) : 0);
+    const fabricCost = o.fabricCost || 0;
+    const stitchingCost = o.stitchingCost !== undefined ? o.stitchingCost : Number((qty * (o.stitchRatePerPc || 0)).toFixed(2));
+    const directCost = o.directCost || 0;
+    const totalDirectCost = Number((fabricCost + stitchingCost + directCost).toFixed(2));
+    rawOrders.push({
+      id: o.id,
+      orderNumber: o.orderNumber,
+      orderType: 'manufacturer',
+      date,
+      monthKey,
+      customerId: o.customerId,
+      customerName: cust?.businessName || cust?.name || 'Walk-in Party',
+      summary: [o.fabric, o.printDetails].filter(Boolean).join(' • ') || 'Manufacturing Job',
+      qty,
+      status: o.status,
+      paymentStatus: o.paymentStatus,
+      revenue: o.grandTotal || 0,
+      fabricCost,
+      stitchingCost,
+      stitchRatePerPc: o.stitchRatePerPc,
+      directCost,
+      totalDirectCost,
+    });
+  }
+
+  for (const o of state.printingOrders || []) {
+    if (o.status === 'cancelled') continue;
+    const date = (o.date || o.createdAt || '').slice(0, 10);
+    const monthKey = date.slice(0, 7);
+    const cust = customersById.get(o.customerId);
+    const qty = o.quantity || 0;
+    const fabricCost = o.fabricCost || 0;
+    const stitchingCost = o.stitchingCost || 0;
+    const directCost = o.directCost || 0;
+    const totalDirectCost = Number((fabricCost + stitchingCost + directCost).toFixed(2));
+    const itemDesc = o.lineItems?.length
+      ? o.lineItems.map(li => li.name).slice(0, 2).join(', ')
+      : [o.printArea, o.fabric].filter(Boolean).join(' • ');
+    rawOrders.push({
+      id: o.id,
+      orderNumber: o.orderNumber,
+      orderType: 'printing',
+      date,
+      monthKey,
+      customerId: o.customerId,
+      customerName: cust?.businessName || cust?.name || 'Walk-in Party',
+      summary: itemDesc || 'Printing Job',
+      qty,
+      status: o.status,
+      paymentStatus: o.paymentStatus,
+      revenue: o.grandTotal || 0,
+      fabricCost,
+      stitchingCost,
+      directCost,
+      totalDirectCost,
+    });
+  }
+
+  for (const b of state.designerBills || []) {
+    if (b.status === 'cancelled' || (b.grandTotal || 0) <= 0) continue;
+    const date = (b.date || b.createdAt || '').slice(0, 10);
+    const monthKey = date.slice(0, 7);
+    const cust = customersById.get(b.customerId);
+    rawOrders.push({
+      id: b.id,
+      orderNumber: b.billNumber,
+      orderType: 'designer',
+      date,
+      monthKey,
+      customerId: b.customerId,
+      customerName: cust?.businessName || cust?.name || 'Design Client',
+      summary: b.items?.[0]?.description || b.productionJobId || 'Design Service',
+      qty: b.items?.length || 1,
+      status: b.status,
+      paymentStatus: b.paymentStatus,
+      revenue: b.grandTotal || 0,
+      fabricCost: 0,
+      stitchingCost: 0,
+      directCost: 0,
+      totalDirectCost: 0,
+    });
+  }
+
+  // 2. Group active order revenue per month
+  const monthBuckets: Record<string, MonthExpenseBucket> = {};
+  const factoryCountByMonth: Record<string, number> = {};
+
+  for (const mk of new Set([...Object.keys(monthExpenseTotals), ...rawOrders.map(r => r.monthKey).filter(Boolean)])) {
+    monthBuckets[mk] = {
+      monthKey: mk,
+      totalExpenses: monthExpenseTotals[mk] || 0,
+      totalRevenue: 0,
+      orderCount: 0,
+    };
+    factoryCountByMonth[mk] = 0;
+  }
+
+  for (const r of rawOrders) {
+    if (!r.monthKey) continue;
+    monthBuckets[r.monthKey].totalRevenue += r.revenue;
+    monthBuckets[r.monthKey].orderCount += 1;
+    if (r.orderType !== 'designer') {
+      factoryCountByMonth[r.monthKey] = (factoryCountByMonth[r.monthKey] || 0) + 1;
+    }
+  }
+
+  // 3. Allocate that month's Total Factory Expenses %-wise across orders of that month only
+  const rows: OrderProfitRow[] = rawOrders
+    .map(r => {
+      const bucket = r.monthKey ? monthBuckets[r.monthKey] : undefined;
+      const monthFactoryExpenses = bucket?.totalExpenses || 0;
+      const monthRev = bucket?.totalRevenue || 0;
+
+      let factorySharePct = 0;
+      if (monthRev > 0) {
+        factorySharePct = (r.revenue / monthRev) * 100;
+      } else if (monthFactoryExpenses > 0 && r.orderType !== 'designer' && (factoryCountByMonth[r.monthKey] || 0) > 0) {
+        factorySharePct = 100 / factoryCountByMonth[r.monthKey];
+      }
+
+      const allocatedFactoryExpense = Number(((monthFactoryExpenses * factorySharePct) / 100).toFixed(2));
+      const totalCost = Number((r.totalDirectCost + allocatedFactoryExpense).toFixed(2));
+      const netProfit = Number((r.revenue - totalCost).toFixed(2));
+      const profitMarginPct = r.revenue > 0 ? Number(((netProfit / r.revenue) * 100).toFixed(1)) : 0;
+
+      return {
+        ...r,
+        monthFactoryExpenses,
+        factorySharePct: Number(factorySharePct.toFixed(2)),
+        allocatedFactoryExpense,
+        totalCost,
+        netProfit,
+        profitMarginPct,
+      };
+    })
+    .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+
+  return { rows, monthBuckets };
+}
+
 // ─────────────── HOOK ─────────────────────────────────────────────────────────
 
 export const getOrderStorageKey = (userEmail?: string | null): string => {
@@ -1174,13 +1845,20 @@ export function useOrderStore(userEmail?: string | null) {
           b => !['dsg-1', 'dsg-2'].includes(b.id)
         );
         saved.factoryExpenses = saved.factoryExpenses || [];
+        saved.deliveryChallans = saved.deliveryChallans || [];
+        saved.karigars = saved.karigars || [];
+        saved.karigarLogs = saved.karigarLogs || [];
+        if (saved.rawMaterials === undefined) {
+          saved.rawMaterials = SEED.rawMaterials;
+        }
         if (saved.printingGoods === undefined) {
           saved.printingGoods = SEED.printingGoods;
         }
         if (!saved.counters) {
-          saved.counters = { mfg: 0, dsg: 0, prt: 0, pay: 0, quo: 0, exp: 0 };
-        } else if (saved.counters.exp === undefined) {
-          saved.counters.exp = saved.factoryExpenses.length;
+          saved.counters = { mfg: 0, dsg: 0, prt: 0, pay: 0, quo: 0, exp: 0, dc: 0 };
+        } else {
+          if (saved.counters.exp === undefined) saved.counters.exp = saved.factoryExpenses.length;
+          if (saved.counters.dc === undefined) saved.counters.dc = saved.deliveryChallans.length;
         }
 
         // Synchronize real bills and customers for this specific user
@@ -1213,6 +1891,17 @@ export function useOrderStore(userEmail?: string | null) {
     };
   }, []);
 
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const lastLocalActionAtRef = useRef<number>(0);
+
+  const trackedDispatch = useCallback((action: Action) => {
+    if (action.type !== 'LOAD_STATE') {
+      lastLocalActionAtRef.current = Date.now();
+    }
+    dispatch(action);
+  }, []);
+
   // Fetch and synchronize latest order definitions from Supabase database
   useEffect(() => {
     let isMounted = true;
@@ -1221,7 +1910,8 @@ export function useOrderStore(userEmail?: string | null) {
       try {
         const cloudStore = await fetchCloudOrderStore();
         if (cloudStore && isMounted) {
-          const merged = mergeOrderStores(state, cloudStore);
+          const preferRemote = Date.now() - lastLocalActionAtRef.current > 2500;
+          const merged = mergeOrderStores(latestStateRef.current, cloudStore, preferRemote);
           const synced = syncProductionBillingToStore(merged, userEmail || undefined);
           const allocated = applyAllocations(synced);
           localStorage.setItem(storageKey, JSON.stringify(allocated));
@@ -1256,7 +1946,7 @@ export function useOrderStore(userEmail?: string | null) {
 
   return {
     state,
-    dispatch,
+    dispatch: trackedDispatch,
     getCustomer,
     getPrintingService,
     getCustomerLedger: (id: string) => getCustomerLedger(state, id),

@@ -1,16 +1,26 @@
-import React, { useEffect, Component, ErrorInfo, ReactNode } from 'react';
+import React, { useEffect, Component, ErrorInfo, ReactNode, Suspense, lazy } from 'react';
 import { BrowserRouter as Router, Routes, Route, useLocation } from 'react-router-dom';
 import Home from './pages/Home';
-import OrderManagement from './pages/OrderManagement';
-import WebStudio from './pages/WebStudio';
-import Contact from './pages/Contact';
-import DesignDashboard from './pages/DesignDashboard';
-import PrivacyPolicy from './pages/PrivacyPolicy';
-import TermsOfService from './pages/TermsOfService';
-import RefundPolicy from './pages/RefundPolicy';
-import DataRequest from './pages/DataRequest';
 import CookieConsentBanner from './components/layout/CookieConsentBanner';
 import GlassTooltip from './components/common/GlassTooltip';
+
+const OrderManagement = lazy(() => import('./pages/OrderManagement'));
+const WebStudio = lazy(() => import('./pages/WebStudio'));
+const Contact = lazy(() => import('./pages/Contact'));
+const DesignDashboard = lazy(() => import('./pages/DesignDashboard'));
+const PrivacyPolicy = lazy(() => import('./pages/PrivacyPolicy'));
+const TermsOfService = lazy(() => import('./pages/TermsOfService'));
+const RefundPolicy = lazy(() => import('./pages/RefundPolicy'));
+const DataRequest = lazy(() => import('./pages/DataRequest'));
+
+function RouteLoadingFallback() {
+  return (
+    <div className="min-h-screen bg-[#FAF8F5] flex flex-col items-center justify-center gap-3">
+      <div className="w-9 h-9 rounded-full border-3 border-[#E4572E]/25 border-t-[#E4572E] animate-spin" />
+      <p className="text-xs font-bold tracking-wider uppercase text-[#71717A]">Loading workspace…</p>
+    </div>
+  );
+}
 
 // Helper to detect if accessed from an admin / design dashboard subdomain
 function isSubdomainAdmin(): boolean {
@@ -97,50 +107,52 @@ export default function App() {
     <ErrorBoundary>
       <Router>
         <ScrollToTop />
-        <Routes>
-          {/* If accessed on an admin subdomain (e.g. admin.fivenest.in, dashboard.fivenest.in) */}
-          {onAdminSubdomain && (
-            <>
-              <Route path="/" element={<DesignDashboard />} />
-              <Route path="*" element={<DesignDashboard />} />
-            </>
-          )}
+        <Suspense fallback={<RouteLoadingFallback />}>
+          <Routes>
+            {/* If accessed on an admin subdomain (e.g. admin.fivenest.in, dashboard.fivenest.in) */}
+            {onAdminSubdomain && (
+              <>
+                <Route path="/" element={<DesignDashboard />} />
+                <Route path="*" element={<DesignDashboard />} />
+              </>
+            )}
 
-          {/* Dedicated Admin Design & Financial Dashboard Routes */}
-          <Route path="/admin" element={<DesignDashboard />} />
-          <Route path="/admin/*" element={<DesignDashboard />} />
-          <Route path="/dashboard" element={<DesignDashboard />} />
-          <Route path="/dashboard/*" element={<DesignDashboard />} />
-          <Route path="/design-dashboard" element={<DesignDashboard />} />
-          <Route path="/design-dashboard/*" element={<DesignDashboard />} />
+            {/* Dedicated Admin Design & Financial Dashboard Routes */}
+            <Route path="/admin" element={<DesignDashboard />} />
+            <Route path="/admin/*" element={<DesignDashboard />} />
+            <Route path="/dashboard" element={<DesignDashboard />} />
+            <Route path="/dashboard/*" element={<DesignDashboard />} />
+            <Route path="/design-dashboard" element={<DesignDashboard />} />
+            <Route path="/design-dashboard/*" element={<DesignDashboard />} />
 
-          {/* Studio routes — standalone full viewport */}
-          <Route path="/production" element={<WebStudio />} />
-          <Route path="/production/*" element={<WebStudio />} />
-          <Route path="/studio" element={<WebStudio />} />
-          <Route path="/studio/*" element={<WebStudio />} />
+            {/* Studio routes — standalone full viewport */}
+            <Route path="/production" element={<WebStudio />} />
+            <Route path="/production/*" element={<WebStudio />} />
+            <Route path="/studio" element={<WebStudio />} />
+            <Route path="/studio/*" element={<WebStudio />} />
 
-          {/* Orders & Bills Management */}
-          <Route path="/order-management" element={<OrderManagement />} />
-          <Route path="/order-management/*" element={<OrderManagement />} />
-          <Route path="/orders" element={<OrderManagement />} />
-          <Route path="/orders/*" element={<OrderManagement />} />
+            {/* Orders & Bills Management */}
+            <Route path="/order-management" element={<OrderManagement />} />
+            <Route path="/order-management/*" element={<OrderManagement />} />
+            <Route path="/orders" element={<OrderManagement />} />
+            <Route path="/orders/*" element={<OrderManagement />} />
 
-          {/* Contact */}
-          <Route path="/contact" element={<Contact />} />
+            {/* Contact */}
+            <Route path="/contact" element={<Contact />} />
 
-          {/* Legal & Compliance Routes */}
-          <Route path="/privacy" element={<PrivacyPolicy />} />
-          <Route path="/terms" element={<TermsOfService />} />
-          <Route path="/refund" element={<RefundPolicy />} />
-          <Route path="/cancellation-refund" element={<RefundPolicy />} />
-          <Route path="/data-request" element={<DataRequest />} />
-          <Route path="/privacy-request" element={<DataRequest />} />
+            {/* Legal & Compliance Routes */}
+            <Route path="/privacy" element={<PrivacyPolicy />} />
+            <Route path="/terms" element={<TermsOfService />} />
+            <Route path="/refund" element={<RefundPolicy />} />
+            <Route path="/cancellation-refund" element={<RefundPolicy />} />
+            <Route path="/data-request" element={<DataRequest />} />
+            <Route path="/privacy-request" element={<DataRequest />} />
 
-          {/* Home */}
-          <Route path="/" element={<Home />} />
-          <Route path="*" element={<Home />} />
-        </Routes>
+            {/* Home */}
+            <Route path="/" element={<Home />} />
+            <Route path="*" element={<Home />} />
+          </Routes>
+        </Suspense>
         <CookieConsentBanner />
         <GlassTooltip />
       </Router>

@@ -46,6 +46,13 @@ export default function PrintingJobSheetModal({
   const [isGeneratingPDF, setIsGeneratingPDF] = useState(false);
   const [qrFailed, setQrFailed] = useState(false);
   const [shareSuccessToast, setShareSuccessToast] = useState<string | null>(null);
+  const [printLayout, setPrintLayout] = useState<'a4' | 'a5' | 'thermal'>('a4');
+
+  useEffect(() => {
+    const syncProfile = () => setCompany(getCompanyProfile());
+    window.addEventListener('fn_company_profile_updated', syncProfile);
+    return () => window.removeEventListener('fn_company_profile_updated', syncProfile);
+  }, []);
 
   useEffect(() => {
     if (shareSuccessToast) {
@@ -249,7 +256,13 @@ export default function PrintingJobSheetModal({
     ? `https://quickchart.io/qr?size=160&margin=1&text=${encodeURIComponent(upiString)}`
     : '';
 
-  const isSameState = !customer?.state || !company.state || customer.state.toLowerCase().trim() === company.state.toLowerCase().trim();
+  const isSameState =
+    order.taxMode === 'intra'
+      ? true
+      : order.taxMode === 'inter'
+        ? false
+        : !customer?.state || !company.state || customer.state.toLowerCase().trim() === company.state.toLowerCase().trim();
+  const displaySacCode = order.sacCode?.trim() || '998821';
 
   return (
     <>
@@ -331,13 +344,29 @@ export default function PrintingJobSheetModal({
                 </button>
               )}
 
+              {/* Print Format Switcher (A4 / A5 / 80mm) */}
+              <div className="inline-flex items-center rounded-xl border border-[#E8E4DE] bg-[#FAF8F5] p-0.5 text-[11px] font-bold">
+                {(['a4', 'a5', 'thermal'] as const).map(fmtMode => (
+                  <button
+                    key={fmtMode}
+                    type="button"
+                    onClick={() => setPrintLayout(fmtMode)}
+                    className={`px-2 py-1 rounded-lg uppercase transition-all ${
+                      printLayout === fmtMode ? 'bg-white shadow-2xs text-[#E4572E]' : 'text-[#71717A] hover:text-[#171717]'
+                    }`}
+                  >
+                    {fmtMode === 'thermal' ? '80mm' : fmtMode}
+                  </button>
+                ))}
+              </div>
+
               <button
                 type="button"
                 onClick={handlePrint}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] bg-white text-xs font-bold text-[#171717] hover:bg-gray-50 transition-all shadow-2xs"
               >
                 <Printer size={13} />
-                <span>Print (A4)</span>
+                <span>Print ({printLayout === 'thermal' ? '80mm' : printLayout.toUpperCase()})</span>
               </button>
 
               <button
@@ -397,12 +426,18 @@ export default function PrintingJobSheetModal({
             <div
               id="printable-printing-job-sheet"
               ref={sheetRef}
-              className="bg-white max-w-[840px] mx-auto shadow-xl border border-slate-200 overflow-hidden font-sans text-slate-900 print:shadow-none print:border-0 print:max-w-none print:m-0"
+              className={`bg-white mx-auto shadow-xl border border-slate-200 overflow-hidden text-slate-900 print:shadow-none print:border-0 print:max-w-none print:m-0 ${
+                printLayout === 'thermal'
+                  ? 'max-w-[350px] font-mono text-[11px]'
+                  : printLayout === 'a5'
+                    ? 'max-w-[580px] font-sans text-xs'
+                    : 'max-w-[840px] font-sans'
+              }`}
             >
               {/* Signature Dual-Tone Luxury Top Strip */}
               <div className="h-2.5 bg-gradient-to-r from-[#0F172A] via-[#E4572E] to-[#F59E0B]" />
 
-              <div className="p-6 sm:p-8 print:p-6">
+              <div className={printLayout === 'thermal' ? 'p-3.5' : printLayout === 'a5' ? 'p-4 sm:p-5 print:p-4' : 'p-6 sm:p-8 print:p-6'}>
                 {/* ── 1. HEADER SECTION ── */}
                 <div className="flex flex-col sm:flex-row justify-between items-start gap-6 pb-6 border-b border-slate-200">
                   {/* Left: Brand Crest & Company Identity */}
@@ -569,7 +604,7 @@ export default function PrintingJobSheetModal({
                           Printing Work Specification
                         </span>
                         <span className="text-[10px] font-mono font-bold text-slate-500">
-                          SAC 998821
+                          SAC {displaySacCode}
                         </span>
                       </div>
 
@@ -610,6 +645,23 @@ export default function PrintingJobSheetModal({
                         )}
                       </div>
                     </div>
+
+                    {(order.pressTempC || order.linearMeters || order.batchDispatchedQty) && (
+                      <div className="mt-2 pt-2 border-t border-slate-200 flex flex-wrap gap-x-3 gap-y-1 text-[10.5px] text-slate-600">
+                        {order.pressTempC && (
+                          <span>Press: <strong className="text-slate-900">{order.pressTempC}°C / {order.dwellSec || 45}s</strong></span>
+                        )}
+                        {order.linearMeters ? (
+                          <span>Run: <strong className="text-slate-900">{order.linearMeters}m ({order.rollWidthIn || 60}&quot;)</strong></span>
+                        ) : null}
+                        {order.iccProfile && (
+                          <span>Profile: <strong className="text-slate-900">{order.iccProfile}</strong></span>
+                        )}
+                        {order.batchDispatchedQty ? (
+                          <span>Dispatched: <strong className="text-emerald-700">{order.batchDispatchedQty} pcs</strong></span>
+                        ) : null}
+                      </div>
+                    )}
 
                     {order.artworkFile && (
                       <div className="mt-2.5 pt-2 border-t border-slate-200 flex items-center justify-between text-[11px]">
@@ -674,7 +726,7 @@ export default function PrintingJobSheetModal({
                             )}
                           </td>
                           <td className="px-3 py-3 text-center font-mono text-[11px] text-slate-500">
-                            998821
+                            {displaySacCode}
                           </td>
                           <td className="px-3 py-3 text-center">
                             <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 text-[10px] font-bold uppercase text-slate-700">

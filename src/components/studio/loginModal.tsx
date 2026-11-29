@@ -334,11 +334,11 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onClose, onLoginStateCha
           } catch (e) {}
         }
 
-        let balance = 100; // Starting welcome bonus
+        let balance = 0;
         try {
           const details = await fetchUserWallet(userId);
-          if (typeof details.balance === 'number' && details.balance > 0) {
-            balance = details.balance;
+          if (typeof details.balance === 'number' && !isNaN(details.balance)) {
+            balance = Math.max(0, details.balance);
           }
         } catch (e) {}
 
@@ -413,37 +413,19 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onClose, onLoginStateCha
           options: { data: { name: demoName } }
         });
         if (signUpError) {
-          const localUser = {
-            email: demoEmail,
-            name: demoName,
-            balance: type === 'demo' ? 100 : 0
-          };
-          localStorage.setItem('fivenest_active_user', JSON.stringify(localUser));
-          onLoginStateChange(localUser);
-          setSuccessMessage(`Signed in as ${localUser.name}!`);
-          setTimeout(() => { clearMessages(); onClose(); }, 1000);
+          setErrorMessage(friendlyError(signUpError.message || 'Demo login failed.'));
           return;
         }
         data = signUpData;
       }
 
       if (data?.user) {
-        const details = await fetchUserWallet(data.user.id);
-        if (type === 'demo' && details.balance < 10) {
-          try {
-            await supabase.from('credit_transactions').insert({
-              user_id: data.user.id,
-              amount: 100,
-              transaction_type: 'topup',
-              description: 'Sandbox Demo Starting Credit'
-            });
-          } catch (e) {}
-        }
         const finalDetails = await fetchUserWallet(data.user.id);
         const loggedInUser = {
+          id: data.user.id,
           email: data.user.email || demoEmail,
           name: finalDetails.name || demoName,
-          balance: finalDetails.balance || (type === 'demo' ? 100 : 0)
+          balance: typeof finalDetails.balance === 'number' ? Math.max(0, finalDetails.balance) : 0
         };
         localStorage.setItem('fivenest_active_user', JSON.stringify(loggedInUser));
         onLoginStateChange(loggedInUser);
@@ -454,15 +436,7 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onClose, onLoginStateCha
         }, 1200);
       }
     } catch (err: any) {
-      const localUser = {
-        email: demoEmail,
-        name: demoName,
-        balance: type === 'demo' ? 100 : 0
-      };
-      localStorage.setItem('fivenest_active_user', JSON.stringify(localUser));
-      onLoginStateChange(localUser);
-      setSuccessMessage(`Signed in as ${localUser.name}!`);
-      setTimeout(() => { clearMessages(); onClose(); }, 1000);
+      setErrorMessage(friendlyError(err.message || 'Demo login unavailable. Please sign in normally.'));
     } finally {
       setLoading(false);
     }
@@ -546,10 +520,21 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onClose, onLoginStateCha
         ? import.meta.env.VITE_API_URL 
         : DEFAULT_API_URL;
 
+      const { data: { session } } = await supabase.auth.getSession();
+      const authToken = session?.access_token;
+      if (!authToken) {
+        setErrorMessage('Please sign in again before initiating a wallet recharge.');
+        setIsPaying(false);
+        return;
+      }
+
       const response = await fetch(`${API_BASE_URL}/api/payment/create-studio-order`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ amount: rechargeAmount, userId: targetUserId, email: targetEmail })
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${authToken}`
+        },
+        body: JSON.stringify({ amount: rechargeAmount })
       });
 
       const resText = await response.text();
@@ -573,17 +558,22 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onClose, onLoginStateCha
         handler: async (paymentResponse: any) => {
           setSuccessMessage('Payment received! Verifying and updating wallet...');
           try {
-            const currentBal = currentUser?.balance ? Number(currentUser.balance) : 0;
+            const { data: { session: freshSession } } = await supabase.auth.getSession();
+            const freshToken = freshSession?.access_token;
+            if (!freshToken) {
+              throw new Error('Authentication session expired during payment verification.');
+            }
+
             const verifyRes = await fetch(`${API_BASE_URL}/api/payment/verify-studio-payment`, {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${freshToken}`
+              },
               body: JSON.stringify({
                 razorpay_order_id: paymentResponse.razorpay_order_id,
                 razorpay_payment_id: paymentResponse.razorpay_payment_id,
-                razorpay_signature: paymentResponse.razorpay_signature,
-                userId: targetUserId,
-                amount: rechargeAmount,
-                currentBalance: currentBal
+                razorpay_signature: paymentResponse.razorpay_signature
               })
             });
             const vText = await verifyRes.text();
@@ -593,44 +583,24 @@ export const LoginModal: React.FC<LoginModalProps> = ({ onClose, onLoginStateCha
             } catch (e) {}
             if (!verifyRes.ok || verifyData.error) throw new Error(verifyData.error || 'Verification failed');
 
-            // Strictly add recharge to existing balance
+            const currentBal = currentUser?.balance ? Number(currentUser.balance) : 0;
+            const credited = typeof verifyData.creditedAmount === 'number' ? verifyData.creditedAmount : rechargeAmount;
             const targetBalance = typeof verifyData.newBalance === 'number' 
               ? verifyData.newBalance 
-              : Math.round((currentBal + rechargeAmount) * 100) / 100;
-
-            // Client-side record assurance
-            try {
-              await supabase.from('credit_transactions').insert({
-                user_id: targetUserId,
-                amount: rechargeAmount,
-                transaction_type: 'topup',
-                description: `Razorpay Online Recharge: ₹${rechargeAmount} (Txn: ${paymentResponse.razorpay_payment_id})`
-              });
-            } catch (e) {}
-
-            // Client-side wallet balance upsert
-            try {
-              await supabase.from('wallet').upsert({ user_id: targetUserId, balance: targetBalance }, { onConflict: 'user_id' });
-            } catch (e) {}
+              : Math.round((currentBal + credited) * 100) / 100;
 
             const updated = { ...currentUser, id: targetUserId, balance: targetBalance };
             localStorage.setItem('fivenest_active_user', JSON.stringify(updated));
             onLoginStateChange(updated);
             window.dispatchEvent(new CustomEvent('fivenest_user_updated', { detail: updated }));
             setIsPaying(false);
-            setSuccessMessage(`✅ Successfully added ₹${rechargeAmount}! Total Balance: ₹${targetBalance.toFixed(2)}`);
+            setSuccessMessage(`✅ Successfully added ₹${credited}! Total Balance: ₹${targetBalance.toFixed(2)}`);
             setTimeout(() => clearMessages(), 4500);
           } catch (err: any) {
             console.error('Verification error:', err);
-            const currentBal = currentUser?.balance ? Number(currentUser.balance) : 0;
-            const targetBalance = Math.round((currentBal + rechargeAmount) * 100) / 100;
-            const updated = { ...currentUser, id: targetUserId, balance: targetBalance };
-            localStorage.setItem('fivenest_active_user', JSON.stringify(updated));
-            onLoginStateChange(updated);
-            window.dispatchEvent(new CustomEvent('fivenest_user_updated', { detail: updated }));
             setIsPaying(false);
-            setSuccessMessage(`✅ Added ₹${rechargeAmount}! Total Balance: ₹${targetBalance.toFixed(2)}`);
-            setTimeout(() => clearMessages(), 4500);
+            setSuccessMessage('');
+            setErrorMessage(err?.message || 'Payment verification failed. Please contact support if amount was debited.');
           }
         },
         prefill: { name: currentUser.name, email: currentUser.email },

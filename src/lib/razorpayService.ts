@@ -89,13 +89,18 @@ export const initiateRazorpayRecharge = async ({
 
     const API_BASE_URL = getApiBaseUrl();
 
-    // 1. Create order on backend
+    // 1. Create order on backend (requires authenticated Supabase session)
     const token = await getAuthToken();
+    if (!token) {
+      onError("Please sign in with your FiveNest account before making a payment.");
+      return;
+    }
+
     const response = await fetch(`${API_BASE_URL}/api/payment/create-studio-order`, {
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
-        ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+        'Authorization': `Bearer ${token}`
       },
       body: JSON.stringify({ amount, userId: targetUserId, email: targetEmail })
     });
@@ -122,21 +127,20 @@ export const initiateRazorpayRecharge = async ({
       order_id: orderId,
       handler: async (paymentResponse: any) => {
         try {
-          const currentBal = currentUser?.balance ? Number(currentUser.balance) : 0;
-          const token = await getAuthToken();
+          const freshToken = await getAuthToken();
+          if (!freshToken) {
+            throw new Error('Authentication session expired during payment verification.');
+          }
           const verifyRes = await fetch(`${API_BASE_URL}/api/payment/verify-studio-payment`, {
             method: 'POST',
             headers: { 
               'Content-Type': 'application/json',
-              ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+              'Authorization': `Bearer ${freshToken}`
             },
             body: JSON.stringify({
               razorpay_order_id: paymentResponse.razorpay_order_id,
               razorpay_payment_id: paymentResponse.razorpay_payment_id,
-              razorpay_signature: paymentResponse.razorpay_signature,
-              userId: targetUserId,
-              amount,
-              currentBalance: currentBal
+              razorpay_signature: paymentResponse.razorpay_signature
             })
           });
 
@@ -150,28 +154,11 @@ export const initiateRazorpayRecharge = async ({
             throw new Error(verifyData.error || 'Payment verification failed');
           }
 
+          const currentBal = currentUser?.balance ? Number(currentUser.balance) : 0;
+          const credited = typeof verifyData.creditedAmount === 'number' ? verifyData.creditedAmount : amount;
           const targetBalance = typeof verifyData.newBalance === 'number' 
             ? verifyData.newBalance 
-            : Math.round((currentBal + amount) * 100) / 100;
-
-          // Record transaction in Supabase
-          const txnDesc = plan 
-            ? `Subscription Recharge: ${plan.name} (₹${amount}) - Valid for ${plan.validityLabel} (Txn: ${paymentResponse.razorpay_payment_id})`
-            : `Razorpay Online Recharge: ₹${amount} (Txn: ${paymentResponse.razorpay_payment_id})`;
-
-          try {
-            await supabase.from('credit_transactions').insert({
-              user_id: targetUserId,
-              amount,
-              transaction_type: 'topup',
-              description: txnDesc
-            });
-          } catch (e) {}
-
-          // Upsert wallet in Supabase
-          try {
-            await supabase.from('wallet').upsert({ user_id: targetUserId, balance: targetBalance }, { onConflict: 'user_id' });
-          } catch (e) {}
+            : Math.round((currentBal + credited) * 100) / 100;
 
           // If a subscription plan was chosen, activate it!
           let activeSub: UserSubscriptionState | null = null;

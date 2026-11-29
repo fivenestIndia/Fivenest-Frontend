@@ -4,7 +4,7 @@ import confetti from 'canvas-confetti';
 import { 
   Play, Download, Sliders, Coins, QrCode, CheckCircle, AlertTriangle, 
   Loader2, X, Palette, Award, Save, Clock, Trash2, Edit2, CheckSquare, 
-  Square, RefreshCw, FolderCheck, Sparkles, Layers, ArrowRight, Zap, Check, CheckCircle2 
+  Square, RefreshCw, FolderCheck, Sparkles, Layers, ArrowRight, Zap, Check, CheckCircle2, Package
 } from 'lucide-react';
 import JSZip from 'jszip';
 import { supabase, fetchUserWallet } from '../../lib/supabaseClient';
@@ -638,7 +638,20 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
   const [customTopupAmount, setCustomTopupAmount] = useState<string>('');
 
   const executePaymentWithWallet = async () => {
-    const isOwnerExempt = currentUser?.email?.toLowerCase().trim() === 'fivenest.india@gmail.com';
+    // Verify live Supabase Auth session (never trust spoofed localStorage alone)
+    let authUser: { id: string; email?: string } | null = null;
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user?.id) {
+        authUser = session.user;
+      }
+    } catch (authErr) {
+      console.warn("Supabase session verification failed:", authErr);
+    }
+
+    const isOwnerExempt = Boolean(
+      authUser?.email && authUser.email.toLowerCase().trim() === 'fivenest.india@gmail.com'
+    );
     if (isOwnerExempt) {
       setShowPaymentModal(false);
       pendingPaymentSummaryRef.current = null;
@@ -652,7 +665,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
       return;
     }
 
-    if (!currentUser) {
+    if (!currentUser || !authUser?.id) {
       alert("Authentication Required:\n\nPlease Sign In or Register to export production-ready prints.");
       onOpenLogin();
       return;
@@ -666,8 +679,6 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     setWalletDeducting(true);
 
     try {
-      const calculatedNewBalance = Math.max(0, Number((currentUser.balance - paymentCost).toFixed(2)));
-      let finalBalance = calculatedNewBalance;
       const activeSummary = pendingPaymentSummaryRef.current || paymentSummary;
       const exportDescription = activeSummary?.descLabel || (() => {
         const billing = getBillingMetrics();
@@ -677,47 +688,31 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
         return `Exported ${descLabel} (${billing.a4Count} A4)`;
       })();
 
-      // 1. Attempt Supabase sync if possible (non-blocking)
-      try {
-        let userId = (currentUser as any)?.id;
-        try {
-          const { data: authData } = await supabase.auth.getUser();
-          if (authData?.user?.id) userId = authData.user.id;
-        } catch (authErr) {
-          console.warn("Supabase auth check bypassed:", authErr);
-        }
+      // 1. Fail-closed server-side credit deduction via Supabase RPC
+      const { data: success, error } = await supabase.rpc('deduct_export_credits', {
+        amount_to_deduct: paymentCost,
+        export_desc: exportDescription
+      });
 
-        if (userId) {
-          try {
-            const { data: success, error } = await supabase.rpc('deduct_export_credits', {
-              amount_to_deduct: paymentCost,
-              export_desc: exportDescription
-            });
-
-            if (!error && success) {
-              const details = await fetchUserWallet(userId);
-              if (details && typeof details.balance === 'number' && !isNaN(details.balance)) {
-                finalBalance = details.balance;
-              }
-            } else if (error) {
-              console.warn("RPC deduct_export_credits returned error, using local balance:", error.message);
-            }
-          } catch (rpcErr) {
-            console.warn("Supabase RPC error:", rpcErr);
-          }
-        }
-
-        // Also record promotional trial balance deduction if active
-        if (currentUser?.email) {
-          deductPromoBalance(currentUser.email, paymentCost, exportDescription).catch(() => {});
-        }
-      } catch (syncErr) {
-        console.warn("Supabase wallet sync warning:", syncErr);
+      if (error || !success) {
+        throw new Error(error?.message || 'Credit deduction failed or insufficient balance in server wallet.');
       }
 
-      // 2. Update user state & localStorage
+      const details = await fetchUserWallet(authUser.id);
+      const finalBalance = (details && typeof details.balance === 'number' && !isNaN(details.balance))
+        ? details.balance
+        : Math.max(0, Number((currentUser.balance - paymentCost).toFixed(2)));
+
+      // Record promotional trial balance deduction if active (non-blocking tracking)
+      if (authUser.email) {
+        deductPromoBalance(authUser.email, paymentCost, exportDescription).catch(() => {});
+      }
+
+      // 2. Update user state & localStorage cache
       const updatedUser = {
         ...currentUser,
+        id: authUser.id,
+        email: authUser.email || currentUser.email,
         balance: finalBalance
       };
 
@@ -757,7 +752,17 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
   const handleDirectUpiPayment = async () => {
     if (upiLoading) return;
 
-    const isOwnerExempt = currentUser?.email?.toLowerCase().trim() === 'fivenest.india@gmail.com';
+    let authUser: { id: string; email?: string } | null = null;
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user?.id) {
+        authUser = session.user;
+      }
+    } catch {}
+
+    const isOwnerExempt = Boolean(
+      authUser?.email && authUser.email.toLowerCase().trim() === 'fivenest.india@gmail.com'
+    );
     if (isOwnerExempt || paymentCost <= 0) {
       setShowPaymentModal(false);
       pendingPaymentSummaryRef.current = null;
@@ -771,7 +776,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
       return;
     }
 
-    if (!currentUser) {
+    if (!currentUser || !authUser?.id) {
       alert("Authentication Required:\n\nPlease sign in before completing payment.");
       setShowPaymentModal(false);
       onOpenLogin();
@@ -794,36 +799,28 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
         currentUser,
         onSuccess: async (newBalance) => {
           let serverBalance = newBalance;
-          try {
-            let userId = (currentUser as any)?.id;
-            try {
-              const { data: authData } = await supabase.auth.getUser();
-              if (authData?.user?.id) userId = authData.user.id;
-            } catch {}
+          const { data: deductSuccess, error: deductErr } = await supabase.rpc('deduct_export_credits', {
+            amount_to_deduct: paymentCost,
+            export_desc: `${upiDescription} (Live UPI: ₹${paymentCost})`
+          });
 
-            if (userId) {
-              // Deduct export credits in database
-              await supabase.rpc('deduct_export_credits', {
-                amount_to_deduct: paymentCost,
-                export_desc: `${upiDescription} (Live UPI: ₹${paymentCost})`
-              }).catch(() => {});
+          if (deductErr || !deductSuccess) {
+            alert(`Payment received into wallet, but export deduction failed: ${deductErr?.message || 'Please retry export from your wallet balance.'}`);
+            setUpiLoading(false);
+            return;
+          }
 
-              const details = await fetchUserWallet(userId);
-              if (details && typeof details.balance === 'number' && !isNaN(details.balance)) {
-                serverBalance = details.balance;
-              } else {
-                serverBalance = Math.max(0, newBalance - paymentCost);
-              }
-            } else {
-              serverBalance = Math.max(0, newBalance - paymentCost);
-            }
-          } catch (e) {
-            console.warn("Deduct RPC warning:", e);
+          const details = await fetchUserWallet(authUser!.id);
+          if (details && typeof details.balance === 'number' && !isNaN(details.balance)) {
+            serverBalance = details.balance;
+          } else {
             serverBalance = Math.max(0, newBalance - paymentCost);
           }
 
           const updatedUser = {
             ...currentUser,
+            id: authUser!.id,
+            email: authUser!.email || currentUser.email,
             balance: serverBalance
           };
           localStorage.setItem('fivenest_active_user', JSON.stringify(updatedUser));
@@ -3291,14 +3288,24 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     executeAction: () => Promise<void>,
     summary: PaymentSummaryInfo
   ) => {
-    const isOwnerExempt = currentUser?.email?.toLowerCase().trim() === 'fivenest.india@gmail.com';
+    let authUser: { id: string; email?: string } | null = null;
+    try {
+      const { data: { session } } = await supabase.auth.getSession();
+      if (session?.user?.id) {
+        authUser = session.user;
+      }
+    } catch {}
+
+    const isOwnerExempt = Boolean(
+      authUser?.email && authUser.email.toLowerCase().trim() === 'fivenest.india@gmail.com'
+    );
 
     if (testMode || cost <= 0 || isOwnerExempt) {
       await executeAction();
       return;
     }
 
-    if (!currentUser) {
+    if (!currentUser || !authUser?.id) {
       alert("Authentication Required:\n\nPlease Sign In or Register to export production-ready prints.");
       onOpenLogin();
       return;
@@ -3654,49 +3661,119 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
                 </div>
               </div>
             ) : (
-              <button 
-                type="button"
-                className="btn"
-                onClick={() => handleExportPDF()} 
-                style={{ 
-                  padding: '11px 22px', 
-                  fontSize: '13px', 
-                  fontWeight: '900', 
-                  letterSpacing: '0.03em',
-                  borderRadius: '10px',
-                  border: !anyArtworkUploaded ? '1px solid #FCA5A5' : 'none',
-                  background: !anyArtworkUploaded
-                    ? '#FEF2F2'
-                    : (getItemsToExport().length > 0 
-                        ? 'linear-gradient(135deg, #E4572E 0%, #EA580C 100%)' 
-                        : '#F3F4F6'),
-                  color: !anyArtworkUploaded
-                    ? '#DC2626'
-                    : (getItemsToExport().length > 0 ? '#FFFFFF' : '#9CA3AF'),
-                  boxShadow: anyArtworkUploaded && getItemsToExport().length > 0 
-                    ? '0 4px 14px rgba(228, 87, 46, 0.35)' 
-                    : 'none',
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  gap: '8px',
-                  transition: 'all 0.2s ease',
-                  whiteSpace: 'nowrap'
-                }}
-              >
-                {!anyArtworkUploaded ? (
-                  <>
-                    <AlertTriangle size={16} color="#DC2626" /> 
-                    <span>Artwork Missing (Upload in Step 1)</span>
-                  </>
-                ) : (
-                  <>
-                    <Download size={16} style={{ color: '#FFFFFF' }} /> 
-                    <span>Export Production ZIP ({getItemsToExport().length} Panels)</span>
-                  </>
-                )}
-              </button>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      const metrics = getBillingMetrics();
+                      const sizeQuantities: Record<string, { half: number; full: number }> = {};
+                      if (metadata.manualMode && metadata.manualGrid) {
+                        Object.entries(metadata.manualGrid).forEach(([sz, counts]) => {
+                          const half = (Number(counts?.fb) || 0) + (Number(counts?.half) || 0);
+                          const full = Number(counts?.full) || 0;
+                          if (half > 0 || full > 0) sizeQuantities[sz] = { half, full };
+                        });
+                      } else {
+                        records.forEach((r) => {
+                          const sz = String(r.size || 'L').trim();
+                          if (!sizeQuantities[sz]) sizeQuantities[sz] = { half: 0, full: 0 };
+                          if (r.sleeve === 'full') sizeQuantities[sz].full += Number(r.qty) || 1;
+                          else sizeQuantities[sz].half += Number(r.qty) || 1;
+                        });
+                      }
+                      const totalFromSizes = Object.values(sizeQuantities).reduce((s, v) => s + v.half + v.full, 0);
+                      const sheetInches = nestingSheets.length > 0
+                        ? nestingSheets.reduce((sum, sh: any) => sum + (Number(sh?.usedHeight) || Number(sh?.height) || 0), 0)
+                        : metrics.exportItems.reduce((area, it) => area + ((Number(it.w) || 15) * (Number(it.h) || 21)), 0) / 58 * 1.06;
+                      const estLinearMeters = Number((sheetInches * 0.0254).toFixed(2));
+                      const prefill = {
+                        customerName: (metadata.customerName || '').trim(),
+                        orderNum: (metadata.orderNum || '').trim(),
+                        whatsapp: (metadata.whatsapp || '').trim(),
+                        fileName: (metadata.fileName || '').trim(),
+                        totalJerseys: metrics.totalJerseys || totalFromSizes || 0,
+                        linearMeters: estLinearMeters > 0 ? estLinearMeters : undefined,
+                        rollWidthIn: 60,
+                        sizeQuantities,
+                        artworkSummary: [
+                          frontHasArtwork ? 'Front' : '',
+                          backHasArtwork ? 'Back' : '',
+                          sleeveHasArtwork ? 'Sleeves' : '',
+                          collarHasArtwork ? 'Collar' : '',
+                        ].filter(Boolean).join(' + ') || 'Full Sublimation',
+                        createdAt: new Date().toISOString(),
+                      };
+                      localStorage.setItem('fn_portal_prefill_job', JSON.stringify(prefill));
+                      window.location.href = '/orders?fromStudio=1';
+                    } catch (err) {
+                      console.error('Failed to send job to Order Portal:', err);
+                    }
+                  }}
+                  style={{
+                    padding: '10px 14px',
+                    fontSize: '12px',
+                    fontWeight: '800',
+                    borderRadius: '10px',
+                    border: '1px solid #DDD9D2',
+                    background: '#FFFFFF',
+                    color: '#171717',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '6px',
+                    boxShadow: '0 1px 2px rgba(0,0,0,0.04)',
+                    whiteSpace: 'nowrap'
+                  }}
+                  title="Send this Studio job & roster sizes directly to Order Portal to create an order or printing invoice"
+                >
+                  <Package size={14} style={{ color: '#2563EB' }} />
+                  <span>Send to Order Portal</span>
+                </button>
+                <button 
+                  type="button"
+                  className="btn"
+                  onClick={() => handleExportPDF()} 
+                  style={{ 
+                    padding: '11px 22px', 
+                    fontSize: '13px', 
+                    fontWeight: '900', 
+                    letterSpacing: '0.03em',
+                    borderRadius: '10px',
+                    border: !anyArtworkUploaded ? '1px solid #FCA5A5' : 'none',
+                    background: !anyArtworkUploaded
+                      ? '#FEF2F2'
+                      : (getItemsToExport().length > 0 
+                          ? 'linear-gradient(135deg, #E4572E 0%, #EA580C 100%)' 
+                          : '#F3F4F6'),
+                    color: !anyArtworkUploaded
+                      ? '#DC2626'
+                      : (getItemsToExport().length > 0 ? '#FFFFFF' : '#9CA3AF'),
+                    boxShadow: anyArtworkUploaded && getItemsToExport().length > 0 
+                      ? '0 4px 14px rgba(228, 87, 46, 0.35)' 
+                      : 'none',
+                    cursor: 'pointer',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '8px',
+                    transition: 'all 0.2s ease',
+                    whiteSpace: 'nowrap'
+                  }}
+                >
+                  {!anyArtworkUploaded ? (
+                    <>
+                      <AlertTriangle size={16} color="#DC2626" /> 
+                      <span>Artwork Missing (Upload in Step 1)</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download size={16} style={{ color: '#FFFFFF' }} /> 
+                      <span>Export Production ZIP ({getItemsToExport().length} Panels)</span>
+                    </>
+                  )}
+                </button>
+              </div>
             )}
 
           </div>

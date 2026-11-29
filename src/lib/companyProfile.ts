@@ -41,7 +41,12 @@ export const DEFAULT_COMPANY: CompanyProfile = {
   terms: '1. Goods once sold will not be taken back.\n2. 50% advance with order, balance on delivery.\n3. All disputes subject to local jurisdiction.',
 };
 
+import { supabase } from './supabaseClient';
+
 export const COMPANY_PROFILE_STORAGE_KEY = 'fn_company_profile';
+const BACKEND_BASE = (import.meta.env.VITE_API_URL && import.meta.env.VITE_API_URL.startsWith('http'))
+  ? import.meta.env.VITE_API_URL
+  : 'https://fivenest-backend.onrender.com';
 
 export function getCompanyProfile(): CompanyProfile {
   try {
@@ -55,9 +60,61 @@ export function getCompanyProfile(): CompanyProfile {
   return DEFAULT_COMPANY;
 }
 
+export async function saveCloudCompanyProfile(profile: CompanyProfile): Promise<boolean> {
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    const token = session?.access_token;
+    if (!token) return false;
+
+    const res = await fetch(`${BACKEND_BASE}/api/orders/company-profile`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
+      body: JSON.stringify({ profile })
+    });
+    return res.ok;
+  } catch (e) {
+    console.warn('Cloud company profile save skipped:', e);
+    return false;
+  }
+}
+
+export async function fetchCloudCompanyProfile(): Promise<CompanyProfile | null> {
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    const token = session?.access_token;
+    if (!token) return null;
+
+    const res = await fetch(`${BACKEND_BASE}/api/orders/company-profile`, {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (!res.ok) return null;
+
+    const json = await res.json();
+    if (json?.success && json.profile && typeof json.profile === 'object') {
+      const merged = { ...DEFAULT_COMPANY, ...json.profile };
+      localStorage.setItem(COMPANY_PROFILE_STORAGE_KEY, JSON.stringify(merged));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('fn_company_profile_updated', { detail: merged }));
+      }
+      return merged;
+    }
+  } catch (e) {
+    console.warn('Cloud company profile fetch skipped:', e);
+  }
+  return null;
+}
+
 export function saveCompanyProfile(profile: CompanyProfile): void {
   try {
     localStorage.setItem(COMPANY_PROFILE_STORAGE_KEY, JSON.stringify(profile));
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('fn_company_profile_updated', { detail: profile }));
+    }
+    // Sync silently to cloud so all owner devices share identical invoice & UPI settings
+    saveCloudCompanyProfile(profile).catch(() => {});
   } catch (e) {
     console.error('Failed to save company profile:', e);
   }

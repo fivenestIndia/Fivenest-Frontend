@@ -1,17 +1,18 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   X, Search, Plus, Trash2, AlertCircle, Settings, ShoppingBag,
-  Package, Tag, Edit3, Sparkles, Check
+  Package, Tag, Edit3, Sparkles, Check, Copy, Zap, CheckCircle2, FileText, Flame
 } from 'lucide-react';
 import {
   useOrderStore, PrintingService, PrintingOrder, PrintingGood,
-  PrintingOrderLineItem, PriceSlab,
+  PrintingOrderLineItem, PriceSlab, DeliveryChallan,
   PAYMENT_MODES, PAYMENT_MODE_LABELS, PaymentMode, STATUS_COLORS, STATUS_LABELS,
-  fmt, getEffectivePrintingRate
+  fmt, getEffectivePrintingRate, getEffectiveGoodPrice, getCustomerCreditAlert
 } from '../../hooks/useOrderStore';
 import TransactionTable, { Column } from './TransactionTable';
 import PrintingJobSheetModal from './PrintingJobSheetModal';
+import type { StudioOrderPrefill } from './OrderForm';
 
 const cn = (...c: (string | undefined | boolean)[]) => c.filter(Boolean).join(' ');
 const today = () => new Date().toISOString().slice(0, 10);
@@ -29,6 +30,8 @@ interface Props {
   store: ReturnType<typeof useOrderStore>;
   onReceivePayment: (customerId: string) => void;
   onViewCustomerLedger?: (customerId: string) => void;
+  studioPrefill?: StudioOrderPrefill | null;
+  onClearStudioPrefill?: () => void;
 }
 
 // ── Add/Edit Custom Printing Good Drawer ──────────────────────────────────────
@@ -427,31 +430,44 @@ function ServiceDrawer({
   );
 }
 
+import DeliveryChallansTab from './DeliveryChallansTab';
+
 // ── New / Edit Printing Order Drawer (with Multi-Good Line Items & Inline Quick Add) ──
 function PrintingOrderDrawer({
   store,
   editOrder,
+  duplicateOrder,
   initialGood,
+  studioPrefill,
   onClose,
   onSaved,
 }: {
   store: ReturnType<typeof useOrderStore>;
   editOrder?: PrintingOrder;
+  duplicateOrder?: PrintingOrder;
   initialGood?: PrintingGood;
+  studioPrefill?: StudioOrderPrefill | null;
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const defaultSvcId = editOrder?.serviceId || store.state.printingServices.find((s) => s.active)?.id || '';
+  const seedOrder = editOrder || duplicateOrder;
+  const defaultSvcId = seedOrder?.serviceId || store.state.printingServices.find((s) => s.active)?.id || '';
+  const matchedCustomerId = !seedOrder && studioPrefill?.customerName
+    ? store.state.customers.find((c) => {
+        const q = studioPrefill.customerName!.toLowerCase().trim();
+        return c.businessName.toLowerCase().trim() === q || c.name.toLowerCase().trim() === q;
+      })?.id || ''
+    : '';
 
-  const [customerId, setCustomerId] = useState(editOrder?.customerId || '');
+  const [customerId, setCustomerId] = useState(seedOrder?.customerId || matchedCustomerId);
   const [custSearch, setCustSearch] = useState('');
   const [custDropOpen, setCustDropOpen] = useState(false);
   const [serviceId, setServiceId] = useState(defaultSvcId);
 
-  // Goods line items (default if initialGood passed or editing an order with lineItems)
+  // Goods line items (default if initialGood passed or editing/duplicating an order with lineItems)
   const [lineItems, setLineItems] = useState<PrintingOrderLineItem[]>(() => {
-    if (editOrder?.lineItems && editOrder.lineItems.length > 0) {
-      return editOrder.lineItems;
+    if (seedOrder?.lineItems && seedOrder.lineItems.length > 0) {
+      return seedOrder.lineItems.map(l => ({ ...l, id: lineUid() }));
     }
     if (initialGood) {
       return [
@@ -470,7 +486,11 @@ function PrintingOrderDrawer({
   });
 
   // Legacy single quantity fallback when no line items are added
-  const [manualQuantity, setManualQuantity] = useState(editOrder && (!editOrder.lineItems || editOrder.lineItems.length === 0) ? editOrder.quantity : 0);
+  const [manualQuantity, setManualQuantity] = useState(
+    seedOrder && (!seedOrder.lineItems || seedOrder.lineItems.length === 0)
+      ? seedOrder.quantity
+      : (studioPrefill?.totalJerseys || 0)
+  );
 
   // Inline Goods picker filter & inline quick-create good
   const [goodSearch, setGoodSearch] = useState('');
@@ -479,23 +499,42 @@ function PrintingOrderDrawer({
   const [quickGoodPrice, setQuickGoodPrice] = useState<string>('');
   const [quickGoodUnit, setQuickGoodUnit] = useState('pc');
 
-  // Job specifications
-  const [showSpecs, setShowSpecs] = useState(Boolean(editOrder?.fabric || editOrder?.color || editOrder?.printArea || editOrder?.artworkFile));
-  const [material, setMaterial] = useState(editOrder?.material || 'Polyester');
-  const [fabric, setFabric] = useState(editOrder?.fabric || '');
-  const [color, setColor] = useState(editOrder?.color || '');
-  const [printArea, setPrintArea] = useState(editOrder?.printArea || '');
-  const [artworkFile, setArtworkFile] = useState(editOrder?.artworkFile || '');
-  const [artworkApproved, setArtworkApproved] = useState(editOrder?.artworkApproved ?? false);
-  const [specialInstructions, setSpecialInstructions] = useState(editOrder?.specialInstructions || '');
+  // Job specifications + Sublimation press recipe & costing
+  const [showSpecs, setShowSpecs] = useState(
+    Boolean(seedOrder?.fabric || seedOrder?.color || seedOrder?.printArea || seedOrder?.artworkFile || studioPrefill)
+  );
+  const [material, setMaterial] = useState(seedOrder?.material || 'Polyester');
+  const [fabric, setFabric] = useState(seedOrder?.fabric || '');
+  const [color, setColor] = useState(seedOrder?.color || '');
+  const [printArea, setPrintArea] = useState(seedOrder?.printArea || studioPrefill?.artworkSummary || '');
+  const [artworkFile, setArtworkFile] = useState(seedOrder?.artworkFile || studioPrefill?.fileName || studioPrefill?.orderNum || '');
+  const [artworkApproved, setArtworkApproved] = useState(seedOrder?.artworkApproved ?? Boolean(studioPrefill));
+  const [specialInstructions, setSpecialInstructions] = useState(
+    seedOrder?.specialInstructions ||
+      (studioPrefill?.orderNum ? `Imported from Studio Job #${studioPrefill.orderNum}${studioPrefill.customerName ? ` (${studioPrefill.customerName})` : ''}` : '')
+  );
+  const [pressTempC, setPressTempC] = useState<number>(seedOrder?.pressTempC ?? 200);
+  const [dwellSec, setDwellSec] = useState<number>(seedOrder?.dwellSec ?? 45);
+  const [rollWidthIn, setRollWidthIn] = useState<number>(seedOrder?.rollWidthIn ?? studioPrefill?.rollWidthIn ?? 60);
+  const [linearMeters, setLinearMeters] = useState<number>(seedOrder?.linearMeters ?? studioPrefill?.linearMeters ?? 0);
+  const [iccProfile, setIccProfile] = useState<string>(seedOrder?.iccProfile || 'sRGB Vibrant');
+  const [rejectQty, setRejectQty] = useState<number>(editOrder?.rejectQty ?? 0);
+  const [fabricCost, setFabricCost] = useState<number>(seedOrder?.fabricCost ?? 0);
+  const [stitchingCost, setStitchingCost] = useState<number>(seedOrder?.stitchingCost ?? 0);
+  const [directCost, setDirectCost] = useState<number>(seedOrder?.directCost ?? 0);
+  const [batchDispatchedQty, setBatchDispatchedQty] = useState<number>(editOrder?.batchDispatchedQty ?? 0);
+  const [creditNoteAmount, setCreditNoteAmount] = useState<number>(editOrder?.creditNoteAmount ?? 0);
+  const [savedRateNotice, setSavedRateNotice] = useState<string | null>(null);
 
   // Dates, Status & Financials
   const [date, setDate] = useState(editOrder?.date || today());
   const [requiredDate, setRequiredDate] = useState(editOrder?.requiredDate || addDays(today(), 7));
   const [status, setStatus] = useState<PrintingOrder['status']>(editOrder?.status || 'received');
-  const [additionalCharges, setAdditionalCharges] = useState(editOrder?.additionalCharges || 0);
-  const [discount, setDiscount] = useState(editOrder?.discount || 0);
-  const [gstPct, setGstPct] = useState(editOrder?.gstPct ?? 12);
+  const [additionalCharges, setAdditionalCharges] = useState(seedOrder?.additionalCharges || 0);
+  const [discount, setDiscount] = useState(seedOrder?.discount || 0);
+  const [gstPct, setGstPct] = useState(seedOrder?.gstPct ?? 12);
+  const [taxMode, setTaxMode] = useState<'auto' | 'intra' | 'inter'>(seedOrder?.taxMode || 'auto');
+  const [sacCode, setSacCode] = useState(seedOrder?.sacCode || '998821');
 
   // Advance payment (for new orders)
   const [showAdvance, setShowAdvance] = useState(false);
@@ -504,6 +543,7 @@ function PrintingOrderDrawer({
   const [errors, setErrors] = useState<Record<string, string>>({});
 
   const selectedCustomer = store.state.customers.find((c) => c.id === customerId);
+  const creditAlert = useMemo(() => getCustomerCreditAlert(store.state, customerId), [store.state, customerId]);
   const selectedService = store.state.printingServices.find((s) => s.id === serviceId);
   const filteredCustomers = store.state.customers.filter(
     (c) =>
@@ -539,11 +579,14 @@ function PrintingOrderDrawer({
     ? lineItems.reduce((acc, l) => acc + (Number(l.rate) || 0) * (Number(l.qty) || 0), 0)
     : appliedRate * manualQuantity;
 
-  const taxableBase = Math.max(0, subtotal + additionalCharges - discount);
+  const taxableBase = Math.max(0, subtotal + additionalCharges - discount - creditNoteAmount);
   const gstAmount = Number(((taxableBase * gstPct) / 100).toFixed(2));
   const grandTotal = Number((taxableBase + gstAmount).toFixed(2));
+  const estProfit = taxableBase - ((fabricCost || 0) + (stitchingCost || 0) + (directCost || 0));
+  const estProfitPct = taxableBase > 0 ? Math.round((estProfit / taxableBase) * 100) : 0;
 
   const handleAddGoodToBill = (g: PrintingGood) => {
+    const eff = getEffectiveGoodPrice(g, customerId);
     setLineItems((prev) => {
       const existing = prev.find((item) => item.goodId === g.id);
       if (existing) {
@@ -560,9 +603,9 @@ function PrintingOrderDrawer({
           goodId: g.id,
           name: g.name,
           unit: g.unit || 'pc',
-          rate: g.price,
+          rate: eff.price,
           qty: 1,
-          amount: g.price,
+          amount: eff.price,
         },
       ];
     });
@@ -672,11 +715,24 @@ function PrintingOrderDrawer({
           artworkFile,
           artworkApproved,
           specialInstructions,
+          pressTempC: pressTempC || undefined,
+          dwellSec: dwellSec || undefined,
+          rollWidthIn: rollWidthIn || undefined,
+          linearMeters: linearMeters || undefined,
+          iccProfile: iccProfile || undefined,
+          rejectQty: rejectQty || undefined,
+          fabricCost: fabricCost || undefined,
+          stitchingCost: stitchingCost || undefined,
+          directCost: directCost || undefined,
+          batchDispatchedQty: batchDispatchedQty || undefined,
+          creditNoteAmount: creditNoteAmount || undefined,
           subtotal,
           additionalCharges,
           discount,
           gstPct,
           gstAmount,
+          taxMode,
+          sacCode: sacCode.trim() || '998821',
           grandTotal,
         },
       });
@@ -701,11 +757,24 @@ function PrintingOrderDrawer({
           artworkFile,
           artworkApproved,
           specialInstructions,
+          pressTempC: pressTempC || undefined,
+          dwellSec: dwellSec || undefined,
+          rollWidthIn: rollWidthIn || undefined,
+          linearMeters: linearMeters || undefined,
+          iccProfile: iccProfile || undefined,
+          rejectQty: rejectQty || undefined,
+          fabricCost: fabricCost || undefined,
+          stitchingCost: stitchingCost || undefined,
+          directCost: directCost || undefined,
+          batchDispatchedQty: batchDispatchedQty || undefined,
+          creditNoteAmount: creditNoteAmount || undefined,
           subtotal,
           additionalCharges,
           discount,
           gstPct,
           gstAmount,
+          taxMode,
+          sacCode: sacCode.trim() || '998821',
           grandTotal,
           totalPaid: 0,
           outstanding: grandTotal,
@@ -834,6 +903,17 @@ function PrintingOrderDrawer({
                   {errors.customer}
                 </p>
               )}
+              {creditAlert.message && (
+                <div className={cn(
+                  'mt-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold flex items-center gap-1',
+                  creditAlert.overLimit
+                    ? 'bg-red-50 border-red-200 text-red-700'
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                )}>
+                  <AlertCircle size={12} className="shrink-0" />
+                  <span>{creditAlert.message}</span>
+                </div>
+              )}
             </div>
 
             <div>
@@ -958,6 +1038,7 @@ function PrintingOrderDrawer({
               <div className="flex flex-wrap gap-2">
                 {filteredGoods.map((g) => {
                   const inBill = lineItems.find((l) => l.goodId === g.id);
+                  const eff = getEffectiveGoodPrice(g, customerId);
                   return (
                     <button
                       key={g.id}
@@ -969,11 +1050,15 @@ function PrintingOrderDrawer({
                           ? 'bg-[#FFF5F2] border-[#E4572E] text-[#E4572E] shadow-2xs'
                           : 'bg-white border-[#E8E4DE] text-[#171717] hover:border-[#E4572E]/60 hover:bg-white'
                       )}
+                      title={eff.isCustom ? `Party rate active for ${selectedCustomer?.businessName || 'customer'} (catalog: ₹${g.price})` : g.description}
                     >
                       {inBill ? <Check size={12} className="text-[#E4572E]" /> : <Plus size={12} className="text-[#71717A]" />}
                       <span>{g.name}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[#FAF8F5] border border-[#E8E4DE] font-mono text-[11px] font-black text-[#171717]">
-                        ₹{g.price}
+                      <span className={cn(
+                        'px-1.5 py-0.5 rounded border font-mono text-[11px] font-black',
+                        eff.isCustom ? 'bg-blue-50 border-blue-200 text-blue-700' : 'bg-[#FAF8F5] border-[#E8E4DE] text-[#171717]'
+                      )}>
+                        ₹{eff.price}{eff.isCustom ? '★' : ''}
                       </span>
                       {inBill && (
                         <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-[#E4572E] text-white text-[10px]">
@@ -984,6 +1069,11 @@ function PrintingOrderDrawer({
                   );
                 })}
               </div>
+            )}
+            {savedRateNotice && (
+              <p className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1">
+                ✓ {savedRateNotice}
+              </p>
             )}
           </div>
 
@@ -1002,64 +1092,89 @@ function PrintingOrderDrawer({
                 </button>
               </div>
               <div className="divide-y divide-[#F0EDE8]">
-                {lineItems.map((item, idx) => (
-                  <div key={item.id} className="p-3 grid grid-cols-12 gap-2 items-center">
-                    <div className="col-span-5">
-                      <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
-                        Item #{idx + 1}
-                      </label>
-                      <input
-                        value={item.name}
-                        onChange={(e) => updateLineItem(item.id, { name: e.target.value })}
-                        placeholder="Item name"
-                        className="w-full px-2.5 py-1.5 rounded-lg border border-[#E8E4DE] text-xs font-semibold focus:outline-none focus:border-[#E4572E]"
-                      />
+                {lineItems.map((item, idx) => {
+                  const catalogGood = item.goodId ? activeGoods.find(g => g.id === item.goodId) : undefined;
+                  const currentPartyRate = catalogGood ? getEffectiveGoodPrice(catalogGood, customerId).price : item.rate;
+                  const canRememberRate = Boolean(customerId && catalogGood && Number(item.rate) !== currentPartyRate);
+                  return (
+                    <div key={item.id} className="p-3 space-y-1.5">
+                      <div className="grid grid-cols-12 gap-2 items-center">
+                        <div className="col-span-5">
+                          <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
+                            Item #{idx + 1}
+                          </label>
+                          <input
+                            value={item.name}
+                            onChange={(e) => updateLineItem(item.id, { name: e.target.value })}
+                            placeholder="Item name"
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-[#E8E4DE] text-xs font-semibold focus:outline-none focus:border-[#E4572E]"
+                          />
+                        </div>
+                        <div className="col-span-2">
+                          <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
+                            Qty ({item.unit || 'pc'})
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            value={item.qty || ''}
+                            onChange={(e) => updateLineItem(item.id, { qty: parseInt(e.target.value) || 0 })}
+                            className="w-full px-2 py-1.5 rounded-lg border border-[#E8E4DE] text-xs font-bold text-center focus:outline-none focus:border-[#E4572E]"
+                          />
+                        </div>
+                        <div className="col-span-2">
+                          <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
+                            Rate (₹)
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            step="0.5"
+                            value={item.rate || ''}
+                            onChange={(e) => updateLineItem(item.id, { rate: parseFloat(e.target.value) || 0 })}
+                            className="w-full px-2 py-1.5 rounded-lg border border-[#E8E4DE] text-xs font-bold text-right focus:outline-none focus:border-[#E4572E]"
+                          />
+                        </div>
+                        <div className="col-span-2 text-right">
+                          <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
+                            Amount
+                          </label>
+                          <span className="text-xs font-black font-mono text-[#E4572E]">
+                            {fmt((Number(item.qty) || 0) * (Number(item.rate) || 0))}
+                          </span>
+                        </div>
+                        <div className="col-span-1 flex justify-end pt-3">
+                          <button
+                            type="button"
+                            onClick={() => removeLineItem(item.id)}
+                            className="p-1 text-red-400 hover:text-red-600 hover:bg-red-50 rounded"
+                            title="Remove line"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                      {canRememberRate && catalogGood && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              store.dispatch({
+                                type: 'SET_PRINTING_GOOD_CUSTOMER_PRICE',
+                                payload: { goodId: catalogGood.id, customerId, price: Number(item.rate) || 0 },
+                              });
+                              setSavedRateNotice(`Saved ₹${item.rate} for "${catalogGood.name}" on ${selectedCustomer?.businessName || 'customer'}`);
+                              setTimeout(() => setSavedRateNotice(null), 3500);
+                            }}
+                            className="text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-md hover:bg-blue-100"
+                          >
+                            ★ Remember ₹{item.rate} for {selectedCustomer?.businessName || 'this party'}
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <div className="col-span-2">
-                      <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
-                        Qty ({item.unit || 'pc'})
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        value={item.qty || ''}
-                        onChange={(e) => updateLineItem(item.id, { qty: parseInt(e.target.value) || 0 })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-[#E8E4DE] text-xs font-bold text-center focus:outline-none focus:border-[#E4572E]"
-                      />
-                    </div>
-                    <div className="col-span-2">
-                      <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
-                        Rate (₹)
-                      </label>
-                      <input
-                        type="number"
-                        min="0"
-                        step="0.5"
-                        value={item.rate || ''}
-                        onChange={(e) => updateLineItem(item.id, { rate: parseFloat(e.target.value) || 0 })}
-                        className="w-full px-2 py-1.5 rounded-lg border border-[#E8E4DE] text-xs font-bold text-right focus:outline-none focus:border-[#E4572E]"
-                      />
-                    </div>
-                    <div className="col-span-2 text-right">
-                      <label className="text-[9px] font-bold uppercase text-[#71717A] block mb-0.5">
-                        Amount
-                      </label>
-                      <span className="text-xs font-black font-mono text-[#E4572E]">
-                        {fmt((Number(item.qty) || 0) * (Number(item.rate) || 0))}
-                      </span>
-                    </div>
-                    <div className="col-span-1 flex justify-end pt-3">
-                      <button
-                        type="button"
-                        onClick={() => removeLineItem(item.id)}
-                        className="p-1 text-red-400 hover:text-red-600 hover:bg-red-50 rounded"
-                        title="Remove line"
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
               {errors.quantity && <p className="text-red-500 text-xs px-3 pb-2">{errors.quantity}</p>}
             </div>
@@ -1092,55 +1207,136 @@ function PrintingOrderDrawer({
             </div>
           )}
 
-          {/* Optional Print Technical Specs Accordion */}
+          {/* Optional Print Technical Specs + Heat-Press Recipe & Job Costing Accordion */}
           <div className="border border-[#E8E4DE] rounded-xl overflow-hidden">
             <button
               type="button"
               onClick={() => setShowSpecs(!showSpecs)}
               className="w-full px-4 py-2.5 bg-[#FAF8F5] flex items-center justify-between text-xs font-bold text-[#52525B] hover:text-[#171717]"
             >
-              <span>🧵 Job Specifications (Fabric, Color, Print Area, Artwork)</span>
-              <span>{showSpecs ? 'Hide ▴' : 'Add Specs ▾'}</span>
+              <span>🔥 Job Specs, Heat-Press Recipe, Linear Meters & Profit Costing</span>
+              <span>{showSpecs ? 'Hide ▴' : 'Add Specs / Costing ▾'}</span>
             </button>
             {showSpecs && (
-              <div className="p-4 grid grid-cols-2 gap-3 bg-white border-t border-[#E8E4DE]">
-                {[
-                  { label: 'Material', val: material, set: setMaterial },
-                  { label: 'Fabric', val: fabric, set: setFabric },
-                  { label: 'Color', val: color, set: setColor },
-                  { label: 'Print Area', val: printArea, set: setPrintArea },
-                  { label: 'Artwork File', val: artworkFile, set: setArtworkFile },
-                ].map((f) => (
-                  <div key={f.label}>
+              <div className="p-4 space-y-4 bg-white border-t border-[#E8E4DE]">
+                <div className="grid grid-cols-2 gap-3">
+                  {[
+                    { label: 'Material', val: material, set: setMaterial },
+                    { label: 'Fabric', val: fabric, set: setFabric },
+                    { label: 'Color', val: color, set: setColor },
+                    { label: 'Print Area', val: printArea, set: setPrintArea },
+                    { label: 'Artwork File', val: artworkFile, set: setArtworkFile },
+                  ].map((f) => (
+                    <div key={f.label}>
+                      <label className="text-[10px] font-bold text-[#52525B] uppercase tracking-wider mb-1 block">
+                        {f.label}
+                      </label>
+                      <input
+                        value={f.val}
+                        onChange={(e) => f.set(e.target.value)}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-[#E8E4DE] text-xs focus:outline-none focus:border-[#E4572E]"
+                      />
+                    </div>
+                  ))}
+                  <div className="flex items-center gap-2 mt-4">
+                    <input
+                      type="checkbox"
+                      checked={artworkApproved}
+                      onChange={(e) => setArtworkApproved(e.target.checked)}
+                      className="w-4 h-4 accent-[#E4572E]"
+                    />
+                    <span className="text-xs font-semibold text-[#171717]">Artwork Approved</span>
+                  </div>
+                  <div className="col-span-2">
                     <label className="text-[10px] font-bold text-[#52525B] uppercase tracking-wider mb-1 block">
-                      {f.label}
+                      Special Instructions
                     </label>
                     <input
-                      value={f.val}
-                      onChange={(e) => f.set(e.target.value)}
+                      value={specialInstructions}
+                      onChange={(e) => setSpecialInstructions(e.target.value)}
+                      placeholder="Optional printing notes..."
                       className="w-full px-2.5 py-1.5 rounded-lg border border-[#E8E4DE] text-xs focus:outline-none focus:border-[#E4572E]"
                     />
                   </div>
-                ))}
-                <div className="flex items-center gap-2 mt-4">
-                  <input
-                    type="checkbox"
-                    checked={artworkApproved}
-                    onChange={(e) => setArtworkApproved(e.target.checked)}
-                    className="w-4 h-4 accent-[#E4572E]"
-                  />
-                  <span className="text-xs font-semibold text-[#171717]">Artwork Approved</span>
                 </div>
-                <div className="col-span-2">
-                  <label className="text-[10px] font-bold text-[#52525B] uppercase tracking-wider mb-1 block">
-                    Special Instructions
-                  </label>
-                  <input
-                    value={specialInstructions}
-                    onChange={(e) => setSpecialInstructions(e.target.value)}
-                    placeholder="Optional printing notes..."
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-[#E8E4DE] text-xs focus:outline-none focus:border-[#E4572E]"
-                  />
+
+                {/* Sublimation Heat-Press & Direct Job Costing */}
+                <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#E8E4DE] space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-[#171717] flex items-center gap-1">
+                      <Flame size={12} className="text-[#E4572E]" /> Heat-Press Recipe & Job Margin
+                    </span>
+                    {taxableBase > 0 && (fabricCost > 0 || stitchingCost > 0 || directCost > 0) && (
+                      <span className={cn(
+                        'text-[10px] font-black px-2 py-0.5 rounded-full',
+                        estProfit >= 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
+                      )}>
+                        Margin: {fmt(estProfit)} ({estProfitPct}%)
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Temp (°C)</label>
+                      <input type="number" value={pressTempC || ''} onChange={e => setPressTempC(parseInt(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Time (s)</label>
+                      <input type="number" value={dwellSec || ''} onChange={e => setDwellSec(parseInt(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Roll (in)</label>
+                      <input type="number" value={rollWidthIn || ''} onChange={e => setRollWidthIn(parseInt(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Meters (m)</label>
+                      <input type="number" step="0.1" value={linearMeters || ''} onChange={e => setLinearMeters(parseFloat(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Fabric Exp ₹</label>
+                      <input type="number" value={fabricCost || ''} onChange={e => setFabricCost(parseFloat(e.target.value) || 0)}
+                        placeholder="0"
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Stitching ₹</label>
+                      <input type="number" value={stitchingCost || ''} onChange={e => setStitchingCost(parseFloat(e.target.value) || 0)}
+                        placeholder="0"
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Paper+Ink ₹</label>
+                      <input type="number" value={directCost || ''} onChange={e => setDirectCost(parseFloat(e.target.value) || 0)}
+                        placeholder="0"
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-mono" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">ICC Profile</label>
+                      <input value={iccProfile} onChange={e => setIccProfile(e.target.value)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Dispatched Pcs</label>
+                      <input type="number" value={batchDispatchedQty || ''} onChange={e => setBatchDispatchedQty(parseInt(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Reprint/Reject</label>
+                      <input type="number" value={rejectQty || ''} onChange={e => setRejectQty(parseInt(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white" />
+                    </div>
+                    <div>
+                      <label className="text-[9px] font-bold text-[#71717A] block mb-0.5">Credit Note ₹</label>
+                      <input type="number" value={creditNoteAmount || ''} onChange={e => setCreditNoteAmount(parseFloat(e.target.value) || 0)}
+                        className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white" />
+                    </div>
+                  </div>
                 </div>
               </div>
             )}
@@ -1220,23 +1416,58 @@ function PrintingOrderDrawer({
                 className="w-24 px-2 py-1 rounded-lg border border-[#E8E4DE] text-sm text-right bg-white focus:outline-none focus:border-[#E4572E]"
               />
             </div>
-            <div className="flex items-center justify-between text-sm">
-              <span className="flex items-center gap-2 text-[#52525B]">
-                GST
-                <select
-                  value={gstPct}
-                  onChange={(e) => setGstPct(Number(e.target.value))}
-                  className="px-1.5 py-0.5 rounded-lg border border-[#E8E4DE] text-xs bg-white font-bold"
-                >
-                  {[0, 5, 12, 18].map((g) => (
-                    <option key={g} value={g}>
-                      {g === 0 ? '0% (No GST)' : `${g}%`}
-                    </option>
-                  ))}
-                </select>
-              </span>
-              <span className="font-semibold font-mono">{fmt(gstAmount)}</span>
+            <div className="space-y-2 pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span className="flex flex-wrap items-center gap-1.5 text-[#52525B]">
+                  GST
+                  <select
+                    value={gstPct}
+                    onChange={(e) => setGstPct(Number(e.target.value))}
+                    className="px-1.5 py-0.5 rounded-lg border border-[#E8E4DE] text-xs bg-white font-bold"
+                  >
+                    {[0, 5, 12, 18].map((g) => (
+                      <option key={g} value={g}>
+                        {g === 0 ? '0% (No GST)' : `${g}%`}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={taxMode}
+                    onChange={(e) => setTaxMode(e.target.value as 'auto' | 'intra' | 'inter')}
+                    className="px-1.5 py-0.5 rounded-lg border border-[#E8E4DE] text-xs bg-white font-semibold text-[#171717]"
+                    title="Choose CGST+SGST (Same State) or IGST (Inter-State)"
+                  >
+                    <option value="auto">Auto (State)</option>
+                    <option value="intra">CGST + SGST</option>
+                    <option value="inter">IGST Only</option>
+                  </select>
+                  <input
+                    type="text"
+                    value={sacCode}
+                    onChange={(e) => setSacCode(e.target.value)}
+                    placeholder="SAC"
+                    className="w-20 px-1.5 py-0.5 rounded-lg border border-[#E8E4DE] text-xs bg-white font-mono text-center"
+                    title="HSN / SAC Code shown on Tax Invoice"
+                  />
+                </span>
+                <span className="font-semibold font-mono">{fmt(gstAmount)}</span>
+              </div>
+              {gstAmount > 0 && (
+                <p className="text-[11px] text-[#71717A] text-right font-mono">
+                  {taxMode === 'inter'
+                    ? `IGST @ ${gstPct}% = ${fmt(gstAmount)}`
+                    : taxMode === 'intra'
+                      ? `CGST @ ${gstPct / 2}% (${fmt(gstAmount / 2)}) + SGST @ ${gstPct / 2}% (${fmt(gstAmount / 2)})`
+                      : `Split automatically by party state on invoice`}
+                </p>
+              )}
             </div>
+            {creditNoteAmount > 0 && (
+              <div className="flex items-center justify-between text-xs text-red-600 font-bold">
+                <span>Credit Note / Damage Adj</span>
+                <span className="font-mono">- {fmt(creditNoteAmount)}</span>
+              </div>
+            )}
             <div className="border-t border-[#E8E4DE] pt-2 flex justify-between items-center">
               <span className="font-black text-[#171717]">Grand Total</span>
               <span className="text-xl font-black text-[#E4572E] font-mono">{fmt(grandTotal)}</span>
@@ -1246,18 +1477,35 @@ function PrintingOrderDrawer({
           {/* Advance Payment (new order only) */}
           {!editOrder && (
             <div>
-              <div className="flex items-center gap-3 mb-2">
-                <button
-                  type="button"
-                  onClick={() => setShowAdvance(!showAdvance)}
-                  className={cn('relative w-11 h-6 rounded-full transition-all', showAdvance ? 'bg-[#E4572E]' : 'bg-[#D8D5CF]')}
-                >
-                  <span
-                    className="absolute top-0.5 w-5 h-5 bg-white rounded-full shadow transition-all"
-                    style={{ left: showAdvance ? '22px' : '2px' }}
-                  />
-                </button>
-                <span className="text-sm font-semibold text-[#171717]">Add Advance Payment?</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdvance(!showAdvance)}
+                    className={cn('relative w-11 h-6 rounded-full transition-all', showAdvance ? 'bg-[#E4572E]' : 'bg-[#D8D5CF]')}
+                  >
+                    <span
+                      className="absolute top-0.5 w-5 h-5 bg-white rounded-full shadow transition-all"
+                      style={{ left: showAdvance ? '22px' : '2px' }}
+                    />
+                  </button>
+                  <span className="text-sm font-semibold text-[#171717]">Add Advance / Instant Pay?</span>
+                </div>
+                <div className="flex items-center gap-1">
+                  {[25, 50, 100].map(pct => (
+                    <button
+                      key={pct}
+                      type="button"
+                      onClick={() => {
+                        setShowAdvance(true);
+                        setAdvAmount(Math.round((grandTotal * pct) / 100));
+                      }}
+                      className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#FAF8F5] border border-[#E8E4DE] hover:border-[#E4572E] hover:text-[#E4572E]"
+                    >
+                      {pct === 100 ? '100% Paid' : `${pct}%`}
+                    </button>
+                  ))}
+                </div>
               </div>
               <AnimatePresence>
                 {showAdvance && (
@@ -1319,8 +1567,14 @@ function PrintingOrderDrawer({
 }
 
 // ── Main Printing Module ───────────────────────────────────────────────────────
-export default function PrintingModule({ store, onReceivePayment, onViewCustomerLedger }: Props) {
-  const [tab, setTab] = useState<'orders' | 'goods' | 'rates'>('orders');
+export default function PrintingModule({
+  store,
+  onReceivePayment,
+  onViewCustomerLedger,
+  studioPrefill,
+  onClearStudioPrefill,
+}: Props) {
+  const [tab, setTab] = useState<'orders' | 'challans' | 'goods' | 'rates'>('orders');
   const [showServiceDrawer, setShowServiceDrawer] = useState(false);
   const [editService, setEditService] = useState<PrintingService | undefined>();
   const [showGoodDrawer, setShowGoodDrawer] = useState(false);
@@ -1329,8 +1583,100 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
   const [goodCatalogSearch, setGoodCatalogSearch] = useState<string>('');
   const [showOrderDrawer, setShowOrderDrawer] = useState(false);
   const [editingOrder, setEditingOrder] = useState<PrintingOrder | undefined>();
+  const [duplicatingOrder, setDuplicatingOrder] = useState<PrintingOrder | undefined>();
   const [initialOrderGood, setInitialOrderGood] = useState<PrintingGood | undefined>();
   const [viewingOrder, setViewingOrder] = useState<PrintingOrder | null>(null);
+
+  // Express 10-Second Counter Bill Bar state
+  const [showExpressBill, setShowExpressBill] = useState(false);
+  const [expCustomerId, setExpCustomerId] = useState('');
+  const [expGoodId, setExpGoodId] = useState('');
+  const [expQty, setExpQty] = useState<number>(10);
+  const [expRate, setExpRate] = useState<number>(30);
+  const [expGstPct, setExpGstPct] = useState<number>(0);
+  const [expPaidNow, setExpPaidNow] = useState<boolean>(false);
+  const [expPayMode, setExpPayMode] = useState<PaymentMode>('upi');
+
+  useEffect(() => {
+    if (studioPrefill) {
+      setTab('orders');
+      setEditingOrder(undefined);
+      setDuplicatingOrder(undefined);
+      setInitialOrderGood(undefined);
+      setShowOrderDrawer(true);
+    }
+  }, [studioPrefill]);
+
+  const handleSaveExpressBill = () => {
+    const custId = expCustomerId || store.state.customers[0]?.id;
+    const good = (store.state.printingGoods || []).find(g => g.id === expGoodId) || (store.state.printingGoods || [])[0];
+    if (!custId || !good || expQty <= 0) return;
+    const sub = Number((expQty * expRate).toFixed(2));
+    const gstAmt = Number(((sub * expGstPct) / 100).toFixed(2));
+    const gTotal = Number((sub + gstAmt).toFixed(2));
+    const prevCount = store.state.printingOrders.length;
+
+    store.dispatch({
+      type: 'ADD_PRINTING_ORDER',
+      payload: {
+        customerId: custId,
+        serviceId: store.state.printingServices[0]?.id || '',
+        date: today(),
+        requiredDate: today(),
+        deliveryDate: today(),
+        status: 'delivered',
+        paymentStatus: 'unpaid',
+        quantity: expQty,
+        appliedRate: expRate,
+        lineItems: [{
+          id: lineUid(),
+          goodId: good.id,
+          name: good.name,
+          unit: good.unit || 'pc',
+          rate: expRate,
+          qty: expQty,
+          amount: sub,
+        }],
+        material: 'Polyester',
+        fabric: '',
+        color: '',
+        printArea: good.name,
+        artworkFile: '',
+        artworkApproved: true,
+        specialInstructions: 'Express Counter Bill',
+        subtotal: sub,
+        additionalCharges: 0,
+        discount: 0,
+        gstPct: expGstPct,
+        gstAmount: gstAmt,
+        taxMode: 'auto',
+        sacCode: '998821',
+        grandTotal: gTotal,
+        totalPaid: 0,
+        outstanding: gTotal,
+        notes: 'Express POS Bill',
+      },
+    });
+
+    setTimeout(() => {
+      const created = store.state.printingOrders[prevCount] || store.state.printingOrders[store.state.printingOrders.length - 1];
+      if (created && expPaidNow) {
+        store.dispatch({
+          type: 'QUICK_SETTLE_ORDER',
+          payload: {
+            orderId: created.id,
+            orderType: 'printing',
+            customerId: custId,
+            mode: expPayMode,
+            notes: `Instant counter payment for ${created.orderNumber}`,
+          },
+        });
+      }
+      if (created) setViewingOrder(created);
+    }, 60);
+
+    setShowExpressBill(false);
+  };
 
   const goodsList = store.state.printingGoods || [];
   const filteredCatalogGoods = useMemo(() => {
@@ -1430,9 +1776,10 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
     <div className="space-y-4">
       {/* Tab bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-1 bg-[#FAF8F5] border border-[#E8E4DE] rounded-xl p-1 w-fit">
+        <div className="flex items-center gap-1 bg-[#FAF8F5] border border-[#E8E4DE] rounded-xl p-1 w-fit overflow-x-auto">
           {[
             { key: 'orders', label: 'Orders', icon: ShoppingBag, count: store.state.printingOrders.length },
+            { key: 'challans', label: 'Delivery Challans', icon: FileText, count: (store.state.deliveryChallans || []).filter(c => c.status === 'open').length },
             { key: 'goods', label: 'Goods Catalog', icon: Package, count: goodsList.length },
             { key: 'rates', label: 'Rate Cards', icon: Settings, count: store.state.printingServices.length },
           ].map((t) => {
@@ -1442,7 +1789,7 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
                 key={t.key}
                 onClick={() => setTab(t.key as typeof tab)}
                 className={cn(
-                  'flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all',
+                  'flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-semibold transition-all whitespace-nowrap',
                   tab === t.key ? 'bg-white shadow-sm text-[#171717]' : 'text-[#71717A] hover:text-[#171717]'
                 )}
               >
@@ -1459,41 +1806,190 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
           })}
         </div>
 
-        <div className="flex items-center gap-2">
+        {tab === 'orders' && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!expCustomerId && store.state.customers[0]) setExpCustomerId(store.state.customers[0].id);
+                const firstGood = goodsList.find(g => g.active) || goodsList[0];
+                if (!expGoodId && firstGood) {
+                  setExpGoodId(firstGood.id);
+                  setExpRate(getEffectiveGoodPrice(firstGood, expCustomerId || store.state.customers[0]?.id).price);
+                }
+                setShowExpressBill(!showExpressBill);
+              }}
+              className={cn(
+                'flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl border text-sm font-bold transition-all cursor-pointer',
+                showExpressBill
+                  ? 'bg-amber-50 border-amber-400 text-amber-900'
+                  : 'bg-white border-[#E8E4DE] text-[#171717] hover:border-amber-400'
+              )}
+            >
+              <Zap size={14} className="text-amber-500" />
+              <span>10s Express Bill</span>
+            </button>
+            <button
+              onClick={() => {
+                setEditingOrder(undefined);
+                setDuplicatingOrder(undefined);
+                setInitialOrderGood(undefined);
+                setShowOrderDrawer(true);
+              }}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold hover:bg-blue-700 shadow-sm cursor-pointer"
+            >
+              <Plus size={16} /> New Printing Order
+            </button>
+          </div>
+        )}
+        {tab === 'rates' && (
           <button
             onClick={() => {
-              setEditGood(undefined);
-              setShowGoodDrawer(true);
+              setEditService(undefined);
+              setShowServiceDrawer(true);
             }}
-            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white border border-[#E8E4DE] text-[#171717] text-sm font-bold hover:border-[#E4572E]/60 shadow-2xs"
+            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#E4572E] text-white text-sm font-bold hover:bg-[#D4431B] shadow-sm cursor-pointer"
           >
-            <Tag size={15} className="text-[#E4572E]" />
-            <span>+ Add Good</span>
+            <Plus size={16} /> Add Printing Type
           </button>
-          <button
-            onClick={() => {
-              setEditingOrder(undefined);
-              setInitialOrderGood(undefined);
-              setShowOrderDrawer(true);
-            }}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-blue-600 text-white text-sm font-bold hover:bg-blue-700 shadow-sm"
-          >
-            <Plus size={16} /> New Printing Order
-          </button>
-        </div>
+        )}
       </div>
 
       {/* 1. ORDERS TAB */}
       {tab === 'orders' && (
         <div className="space-y-4">
+          {/* 10-Second Express Counter Bill Strip */}
+          {showExpressBill && (
+            <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-black uppercase tracking-wider text-amber-900 flex items-center gap-1.5">
+                  <Zap size={14} className="text-amber-600" /> 10-Second Express Counter Bill
+                </span>
+                <button type="button" onClick={() => setShowExpressBill(false)} className="text-xs text-amber-800 hover:underline">
+                  Close
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 items-end">
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="text-[10px] font-bold text-[#52525B] block mb-1">Party</label>
+                  <select
+                    value={expCustomerId}
+                    onChange={(e) => {
+                      const cid = e.target.value;
+                      setExpCustomerId(cid);
+                      const g = goodsList.find(x => x.id === expGoodId);
+                      if (g) setExpRate(getEffectiveGoodPrice(g, cid).price);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl border border-[#E8E4DE] bg-white text-xs font-semibold"
+                  >
+                    {store.state.customers.length === 0 ? (
+                      <option value="">Add customer first</option>
+                    ) : (
+                      store.state.customers.map(c => (
+                        <option key={c.id} value={c.id}>{c.businessName || c.name}</option>
+                      ))
+                    )}
+                  </select>
+                </div>
+                <div className="col-span-2 sm:col-span-1">
+                  <label className="text-[10px] font-bold text-[#52525B] block mb-1">Good / Print</label>
+                  <select
+                    value={expGoodId}
+                    onChange={(e) => {
+                      const gid = e.target.value;
+                      setExpGoodId(gid);
+                      const g = goodsList.find(x => x.id === gid);
+                      if (g) setExpRate(getEffectiveGoodPrice(g, expCustomerId).price);
+                    }}
+                    className="w-full px-2.5 py-2 rounded-xl border border-[#E8E4DE] bg-white text-xs font-semibold"
+                  >
+                    {goodsList.filter(g => g.active).map(g => (
+                      <option key={g.id} value={g.id}>{g.name} (₹{g.price})</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-[#52525B] block mb-1">Qty</label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={expQty || ''}
+                    onChange={e => setExpQty(parseInt(e.target.value) || 0)}
+                    className="w-full px-2.5 py-2 rounded-xl border border-[#E8E4DE] bg-white text-xs font-bold text-center"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-[#52525B] block mb-1">Rate (₹)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={expRate || ''}
+                    onChange={e => setExpRate(parseFloat(e.target.value) || 0)}
+                    className="w-full px-2.5 py-2 rounded-xl border border-[#E8E4DE] bg-white text-xs font-bold text-right"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] font-bold text-[#52525B] block mb-1">GST</label>
+                  <select
+                    value={expGstPct}
+                    onChange={e => setExpGstPct(Number(e.target.value))}
+                    className="w-full px-2.5 py-2 rounded-xl border border-[#E8E4DE] bg-white text-xs font-bold"
+                  >
+                    {[0, 5, 12, 18].map(g => <option key={g} value={g}>{g}% GST</option>)}
+                  </select>
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-[#171717] cursor-pointer">
+                    <input type="checkbox" checked={expPaidNow} onChange={e => setExpPaidNow(e.target.checked)} className="accent-emerald-600" />
+                    Paid Now ({expPayMode.toUpperCase()})
+                  </label>
+                  {expPaidNow && (
+                    <select
+                      value={expPayMode}
+                      onChange={e => setExpPayMode(e.target.value as PaymentMode)}
+                      className="px-2 py-1 rounded-lg border border-[#E8E4DE] bg-white text-[10px] font-bold"
+                    >
+                      <option value="upi">UPI</option>
+                      <option value="cash">Cash</option>
+                      <option value="bank">Bank</option>
+                    </select>
+                  )}
+                  <button
+                    type="button"
+                    disabled={store.state.customers.length === 0 || expQty <= 0}
+                    onClick={handleSaveExpressBill}
+                    className="w-full py-2 rounded-xl bg-[#E4572E] text-white text-xs font-black hover:bg-[#D4431B] disabled:opacity-40"
+                  >
+                    Save ₹{Math.round(expQty * expRate * (1 + expGstPct / 100))}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           <TransactionTable
             columns={orderColumns}
             rows={store.state.printingOrders}
-            actions={['view', 'edit', 'payment', 'delete']}
+            actions={['view', 'quickPay', 'edit', 'duplicate', 'payment', 'delete']}
             onAction={(action, row) => {
               if (action === 'view') setViewingOrder(row);
+              if (action === 'quickPay') {
+                if (confirm(`Mark ${row.orderNumber} (${fmt(row.outstanding)}) PAID in full via UPI?`)) {
+                  store.dispatch({
+                    type: 'QUICK_SETTLE_ORDER',
+                    payload: { orderId: row.id, orderType: 'printing', customerId: row.customerId, mode: 'upi' },
+                  });
+                }
+              }
               if (action === 'edit') {
                 setEditingOrder(row);
+                setDuplicatingOrder(undefined);
+                setInitialOrderGood(undefined);
+                setShowOrderDrawer(true);
+              }
+              if (action === 'duplicate') {
+                setEditingOrder(undefined);
+                setDuplicatingOrder(row);
                 setInitialOrderGood(undefined);
                 setShowOrderDrawer(true);
               }
@@ -1508,12 +2004,24 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
             emptyDesc="Create your first printing bill using your Goods Catalog."
             onAdd={() => {
               setEditingOrder(undefined);
+              setDuplicatingOrder(undefined);
               setInitialOrderGood(undefined);
               setShowOrderDrawer(true);
             }}
             addLabel="+ New Printing Order"
           />
         </div>
+      )}
+
+      {/* 1B. DELIVERY CHALLANS TAB */}
+      {tab === 'challans' && (
+        <DeliveryChallansTab
+          store={store}
+          onConverted={(createdOrder) => {
+            setTab('orders');
+            setViewingOrder(createdOrder);
+          }}
+        />
       )}
 
       {/* 2. GOODS CATALOG TAB */}
@@ -1653,17 +2161,6 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
       {/* 3. RATE CARDS TAB */}
       {tab === 'rates' && (
         <div className="space-y-4">
-          <div className="flex justify-end">
-            <button
-              onClick={() => {
-                setEditService(undefined);
-                setShowServiceDrawer(true);
-              }}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-[#E4572E] text-white text-sm font-bold hover:bg-[#D4431B] shadow-sm"
-            >
-              <Plus size={16} /> Add Printing Type
-            </button>
-          </div>
           {store.state.printingServices.length === 0 ? (
             <div className="text-center py-16 border border-dashed border-[#E8E4DE] rounded-2xl">
               <Settings size={40} className="mx-auto text-[#D8D5CF] mb-3" />
@@ -1775,16 +2272,22 @@ export default function PrintingModule({ store, onReceivePayment, onViewCustomer
           <PrintingOrderDrawer
             store={store}
             editOrder={editingOrder}
+            duplicateOrder={duplicatingOrder}
             initialGood={initialOrderGood}
+            studioPrefill={studioPrefill}
             onClose={() => {
               setShowOrderDrawer(false);
               setEditingOrder(undefined);
+              setDuplicatingOrder(undefined);
               setInitialOrderGood(undefined);
+              onClearStudioPrefill?.();
             }}
             onSaved={() => {
               setShowOrderDrawer(false);
               setEditingOrder(undefined);
+              setDuplicatingOrder(undefined);
               setInitialOrderGood(undefined);
+              onClearStudioPrefill?.();
             }}
           />
         )}

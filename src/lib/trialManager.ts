@@ -92,6 +92,15 @@ export function normalizePhone(phone: string): string {
   return cleaned;
 }
 
+async function getAuthToken(): Promise<string | null> {
+  try {
+    const { data: { session } } = await supabase.auth.getSession();
+    return session?.access_token || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Fetch current user's trial offer status
  */
@@ -114,27 +123,33 @@ export async function getTrialStatus(userEmail?: string, userId?: string): Promi
 
   const cleanEmail = (userEmail || '').toLowerCase().trim();
 
-  // 1. Try Backend API first
+  // 1. Try Backend API first with verified JWT
   try {
-    const url = `${API_BASE_URL}/api/trial/status?${cleanEmail ? `userEmail=${encodeURIComponent(cleanEmail)}` : `userId=${encodeURIComponent(userId || '')}`}`;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
-    const res = await fetch(url, { signal: controller.signal });
-    clearTimeout(timeoutId);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.claim) {
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data.claim));
-        if (typeof window !== 'undefined') {
-          window.dispatchEvent(new CustomEvent('fivenest_trial_updated', { detail: data.claim }));
+    const token = await getAuthToken();
+    if (token) {
+      const url = `${API_BASE_URL}/api/trial/status`;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 4000);
+      const res = await fetch(url, {
+        headers: { 'Authorization': `Bearer ${token}` },
+        signal: controller.signal
+      });
+      clearTimeout(timeoutId);
+      if (res.ok) {
+        const data = await res.json();
+        if (data.claim) {
+          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(data.claim));
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('fivenest_trial_updated', { detail: data.claim }));
+          }
+          return {
+            hasApplied: data.hasApplied,
+            stage: data.claim.stage,
+            claim: data.claim,
+            daysRemaining: data.daysRemaining || 0,
+            isActive: data.isActive
+          };
         }
-        return {
-          hasApplied: data.hasApplied,
-          stage: data.claim.stage,
-          claim: data.claim,
-          daysRemaining: data.daysRemaining || 0,
-          isActive: data.isActive
-        };
       }
     }
   } catch (err) {
@@ -196,13 +211,20 @@ export async function applyForTrial(params: {
 }): Promise<{ success: boolean; claim?: TrialClaimRecord; message?: string; error?: string }> {
   const cleanEmail = params.userEmail.toLowerCase().trim();
 
-  // Try backend first
+  // Try backend first with verified JWT
   try {
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, error: 'Please sign in first to apply for the trial offer.' };
+    }
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 6000);
     const res = await fetch(`${API_BASE_URL}/api/trial/apply`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
       body: JSON.stringify(params),
       signal: controller.signal
     });
@@ -220,68 +242,18 @@ export async function applyForTrial(params: {
     } else {
       const errData = await res.json().catch(() => ({}));
       const rawError = String(errData?.error || '');
-      // Only return client-blocking error if it's a validation error (400)
-      if (res.status === 400 && rawError && !rawError.includes('buffering timed out')) {
+      if (rawError && !rawError.includes('buffering timed out')) {
         return { success: false, error: rawError };
       }
       console.warn("Backend trial apply returned non-critical status:", res.status, rawError);
     }
   } catch (backendErr) {
-    console.warn("Backend trial apply failed, saving locally:", backendErr);
+    console.warn("Backend trial apply failed:", backendErr);
   }
-
-  // Fallback client-side record
-  const fallbackClaim: TrialClaimRecord = {
-    id: 'trial_' + Date.now(),
-    userId: params.userId || '',
-    userEmail: cleanEmail,
-    businessName: params.businessName.trim(),
-    ownerName: params.ownerName.trim(),
-    mobile: params.mobile.trim(),
-    city: params.city || '',
-    state: params.state || '',
-    gstin: params.gstin || '',
-    stage: 'pending_review',
-    creditGranted: 0,
-    creditUsed: 0,
-    promoBalance: 0,
-    ordersPortalTrial: true,
-    decisionHistory: [
-      {
-        adminEmail: 'System',
-        action: 'application_submitted',
-        amount: 0,
-        note: `Submitted application for ${params.businessName}`,
-        timestamp: new Date().toISOString()
-      }
-    ],
-    flags: {
-      phoneMatch: false,
-      businessMatch: false,
-      ipMatch: false
-    },
-    createdAt: new Date().toISOString()
-  };
-
-  localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(fallbackClaim));
-  if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('fivenest_trial_updated', { detail: fallbackClaim }));
-  }
-
-  // Also save to all local claims list for admin inspection
-  try {
-    const rawList = localStorage.getItem(LOCAL_CLAIMS_LIST_KEY);
-    const list: TrialClaimRecord[] = rawList ? JSON.parse(rawList) : [];
-    const idx = list.findIndex(c => c.userEmail.toLowerCase() === cleanEmail);
-    if (idx >= 0) list[idx] = fallbackClaim;
-    else list.unshift(fallbackClaim);
-    localStorage.setItem(LOCAL_CLAIMS_LIST_KEY, JSON.stringify(list));
-  } catch (e) {}
 
   return {
-    success: true,
-    claim: fallbackClaim,
-    message: "Application submitted! Once approved by admin, ₹100 credit will be added immediately (valid for 14 days)."
+    success: false,
+    error: 'Unable to submit trial application right now. Please try again.'
   };
 }
 
@@ -291,11 +263,18 @@ export async function applyForTrial(params: {
 export async function deductPromoBalance(userEmail: string, amount: number, description?: string): Promise<{ success: boolean; deducted: number; remainingPromo: number }> {
   const cleanEmail = userEmail.toLowerCase().trim();
 
-  // Try backend
+  // Try backend with JWT
   try {
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, deducted: 0, remainingPromo: 0 };
+    }
     const res = await fetch(`${API_BASE_URL}/api/trial/deduct`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`
+      },
       body: JSON.stringify({ userEmail: cleanEmail, amount, description })
     });
     if (res.ok) {
@@ -304,35 +283,13 @@ export async function deductPromoBalance(userEmail: string, amount: number, desc
     }
   } catch (e) {}
 
-  // Fallback local update
-  try {
-    const cached = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (cached) {
-      const claim: TrialClaimRecord = JSON.parse(cached);
-      if (claim.userEmail.toLowerCase() === cleanEmail) {
-        const deductAmt = Math.min(claim.promoBalance, amount);
-        claim.promoBalance = Number((claim.promoBalance - deductAmt).toFixed(2));
-        claim.creditUsed = Number((claim.creditUsed + deductAmt).toFixed(2));
-        claim.decisionHistory.push({
-          adminEmail: 'System',
-          action: 'promo_export_deduction',
-          amount: deductAmt,
-          note: description || `Export deduction: ₹${deductAmt.toFixed(2)}`,
-          timestamp: new Date().toISOString()
-        });
-        localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(claim));
-        return { success: true, deducted: deductAmt, remainingPromo: claim.promoBalance };
-      }
-    }
-  } catch (e) {}
-
   return { success: false, deducted: 0, remainingPromo: 0 };
 }
 
 /**
- * Admin: Fetch all trial claims
+ * Admin: Fetch all trial claims (verified owner JWT required)
  */
-export async function fetchAllTrialClaimsAdmin(adminEmail: string): Promise<{
+export async function fetchAllTrialClaimsAdmin(_adminEmail: string): Promise<{
   success: boolean;
   claims: TrialClaimRecord[];
   stats: {
@@ -347,48 +304,32 @@ export async function fetchAllTrialClaimsAdmin(adminEmail: string): Promise<{
     totalCreditUsed: number;
   };
 }> {
-  // 1. Try Backend
+  const emptyStats = { total: 0, pending: 0, stage1Approved: 0, fullTrialActive: 0, clarification: 0, rejected: 0, flaggedDuplicates: 0, totalCreditDispatched: 0, totalCreditUsed: 0 };
   try {
-    const res = await fetch(`${API_BASE_URL}/api/trial/admin/all?adminEmail=${encodeURIComponent(adminEmail)}`, {
-      headers: { 'x-admin-email': adminEmail }
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, claims: [], stats: emptyStats };
+    }
+    const res = await fetch(`${API_BASE_URL}/api/trial/admin/all`, {
+      headers: { 'Authorization': `Bearer ${token}` }
     });
     if (res.ok) {
       const data = await res.json();
-      return { success: true, claims: data.claims || [], stats: data.stats };
+      return { success: true, claims: data.claims || [], stats: data.stats || emptyStats };
     }
   } catch (e) {
     console.warn("Failed to fetch admin trials from backend:", e);
   }
 
-  // 2. Local fallback list
-  try {
-    const rawList = localStorage.getItem(LOCAL_CLAIMS_LIST_KEY);
-    const claims: TrialClaimRecord[] = rawList ? JSON.parse(rawList) : [];
-    
-    const stats = {
-      total: claims.length,
-      pending: claims.filter(c => c.stage === 'pending_review').length,
-      stage1Approved: claims.filter(c => c.stage === 'approved_stage1').length,
-      fullTrialActive: claims.filter(c => c.stage === 'active_full_trial').length,
-      clarification: claims.filter(c => c.stage === 'clarification_requested').length,
-      rejected: claims.filter(c => c.stage === 'rejected').length,
-      flaggedDuplicates: claims.filter(c => c.flags?.phoneMatch || c.flags?.businessMatch).length,
-      totalCreditDispatched: claims.reduce((s, c) => s + (c.creditGranted || 0), 0),
-      totalCreditUsed: claims.reduce((s, c) => s + (c.creditUsed || 0), 0)
-    };
-
-    return { success: true, claims, stats };
-  } catch (e) {
-    return {
-      success: false,
-      claims: [],
-      stats: { total: 0, pending: 0, stage1Approved: 0, fullTrialActive: 0, clarification: 0, rejected: 0, flaggedDuplicates: 0, totalCreditDispatched: 0, totalCreditUsed: 0 }
-    };
-  }
+  return {
+    success: false,
+    claims: [],
+    stats: emptyStats
+  };
 }
 
 /**
- * Admin: Submit decision on trial claim
+ * Admin: Submit decision on trial claim (verified owner JWT required)
  */
 export async function submitAdminDecision(params: {
   adminEmail: string;
@@ -397,84 +338,31 @@ export async function submitAdminDecision(params: {
   note?: string;
   customAmount?: number;
 }): Promise<{ success: boolean; message?: string; error?: string }> {
-  // 1. Try Backend
   try {
+    const token = await getAuthToken();
+    if (!token) {
+      return { success: false, error: 'Owner authentication session expired. Please sign in again.' };
+    }
     const res = await fetch(`${API_BASE_URL}/api/trial/admin/decision`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'x-admin-email': params.adminEmail
+        'Authorization': `Bearer ${token}`
       },
-      body: JSON.stringify(params)
-    });
-    if (res.ok) {
-      const data = await res.json();
-      return { success: true, message: data.message };
-    } else {
-      const err = await res.json().catch(() => ({}));
-      if (err.error) return { success: false, error: err.error };
-    }
-  } catch (e) {
-    console.warn("Backend admin decision error, updating locally:", e);
-  }
-
-  // 2. Local fallback update
-  try {
-    const rawList = localStorage.getItem(LOCAL_CLAIMS_LIST_KEY);
-    const list: TrialClaimRecord[] = rawList ? JSON.parse(rawList) : [];
-    const claim = list.find(c => c.id === params.claimId);
-    if (claim) {
-      const now = new Date();
-      const fourteenDays = new Date(now.getTime() + 14 * 24 * 60 * 60 * 1000).toISOString();
-
-      if (params.action === 'approve_stage1') {
-        const amt = params.customAmount || 100;
-        claim.stage = 'approved_stage1';
-        claim.creditGranted = amt;
-        claim.promoBalance = amt;
-        claim.activatedAt = now.toISOString();
-        claim.expiresAt = fourteenDays;
-      } else if (params.action === 'approve_stage2_onboarding') {
-        const amt = params.customAmount || 400;
-        claim.stage = 'active_full_trial';
-        claim.creditGranted = (claim.creditGranted || 100) + amt;
-        claim.promoBalance = Number(((claim.promoBalance || 0) + amt).toFixed(2));
-      } else if (params.action === 'fast_track_full') {
-        const amt = params.customAmount || 500;
-        claim.stage = 'active_full_trial';
-        claim.creditGranted = amt;
-        claim.promoBalance = amt;
-        claim.activatedAt = now.toISOString();
-        claim.expiresAt = fourteenDays;
-      } else if (params.action === 'request_clarification') {
-        claim.stage = 'clarification_requested';
-        claim.clarificationMessage = params.note || 'Please provide additional business details.';
-      } else if (params.action === 'reject') {
-        claim.stage = 'rejected';
-        claim.rejectionReason = params.note || 'Ineligible for trial offer.';
-      }
-
-      claim.decisionHistory.push({
-        adminEmail: params.adminEmail,
+      body: JSON.stringify({
+        claimId: params.claimId,
         action: params.action,
-        note: params.note || '',
-        timestamp: new Date().toISOString()
-      });
-
-      localStorage.setItem(LOCAL_CLAIMS_LIST_KEY, JSON.stringify(list));
-      
-      // If matches active claim
-      const activeClaimRaw = localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (activeClaimRaw) {
-        const active: TrialClaimRecord = JSON.parse(activeClaimRaw);
-        if (active.id === claim.id) {
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(claim));
-        }
-      }
-
-      return { success: true, message: `Action ${params.action} applied successfully.` };
+        note: params.note,
+        customAmount: params.customAmount
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      return { success: true, message: data.message };
     }
-  } catch (e) {}
-
-  return { success: false, error: 'Failed to apply admin decision.' };
+    return { success: false, error: data.error || 'Failed to apply admin decision.' };
+  } catch (e: any) {
+    console.warn("Backend admin decision error:", e);
+    return { success: false, error: e?.message || 'Network error while submitting admin decision.' };
+  }
 }

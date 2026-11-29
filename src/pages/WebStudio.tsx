@@ -73,22 +73,14 @@ export default function WebStudio() {
     );
   };
 
-  // Authentication & billing states
+  // Authentication & billing states (verified against live Supabase session on mount)
   const [currentUser, setCurrentUser] = useState<{ email: string; name: string; balance: number; id?: string } | null>(() => {
     try {
       const cutoverDone = localStorage.getItem('fivenest_auth_cutover') === PRODUCTION_AUTH_CUTOVER_VERSION;
       const saved = localStorage.getItem('fivenest_active_user');
 
-      // One-time global purge across all computers/browsers:
-      // Clear out any stale test account sessions (e.g., Ajay) and reset to clean state
       if (!cutoverDone) {
         localStorage.setItem('fivenest_auth_cutover', PRODUCTION_AUTH_CUTOVER_VERSION);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (isMainOwnerAccount(parsed?.email)) {
-            return parsed;
-          }
-        }
         localStorage.removeItem('fivenest_active_user');
         localStorage.removeItem('teedex_active_user');
         Object.keys(localStorage).forEach(key => {
@@ -101,8 +93,8 @@ export default function WebStudio() {
 
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (isSpareTestAccount(parsed?.email)) {
-          localStorage.removeItem('fivenest_active_user');
+        if (isSpareTestAccount(parsed?.email) || isMainOwnerAccount(parsed?.email)) {
+          // Owner and test accounts must be verified by live Supabase session
           return null;
         }
         return parsed;
@@ -252,26 +244,9 @@ export default function WebStudio() {
             window.history.replaceState(null, '', window.location.pathname);
           }
         } else {
-          // No active Supabase session
-          const cached = localStorage.getItem('fivenest_active_user');
-          if (cached) {
-            try {
-              const parsed = JSON.parse(cached);
-              // In production, unverified non-owner accounts MUST NOT stay logged in without an active session
-              if (!isMainOwnerAccount(parsed?.email)) {
-                localStorage.removeItem('fivenest_active_user');
-                setCurrentUser(null);
-                return;
-              }
-            } catch {
-              localStorage.removeItem('fivenest_active_user');
-              setCurrentUser(null);
-              return;
-            }
-          }
-          if (!cached) {
-            setCurrentUser(null);
-          }
+          // No active Supabase session: never trust cached localStorage identity
+          localStorage.removeItem('fivenest_active_user');
+          setCurrentUser(null);
         }
       } catch (e) {
         console.warn("Session check fallback to cached user", e);
@@ -358,6 +333,72 @@ export default function WebStudio() {
 
   const [designConfig, setDesignConfig] = useState<ArtDesignConfig>(defaultDesignConfig);
   const totalQty = records.reduce((acc, r) => acc + r.qty, 0);
+
+  const [portalImportBanner, setPortalImportBanner] = useState<string | null>(null);
+
+  // Import Manufacturing Order prefill when opened via JobSheetModal -> "Open in Studio"
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('prefill') !== 'order') return;
+      const raw = localStorage.getItem('fn_studio_prefill_order');
+      if (!raw) return;
+      const prefill = JSON.parse(raw);
+      localStorage.removeItem('fn_studio_prefill_order');
+
+      setMetadata((prev) => ({
+        ...prev,
+        customerName: prefill.customerName || prev.customerName,
+        orderNum: prefill.orderNumber || prev.orderNum,
+        whatsapp: prefill.phone || prev.whatsapp,
+        fileName: prefill.fileName || prefill.orderNumber || prev.fileName,
+      }));
+
+      if (prefill.sizeQuantities && typeof prefill.sizeQuantities === 'object') {
+        const importedRows: PlayerRecord[] = [];
+        let seq = 1;
+        Object.entries(prefill.sizeQuantities as Record<string, { half?: number; full?: number }>).forEach(([sz, counts]) => {
+          const half = Number(counts?.half) || 0;
+          const full = Number(counts?.full) || 0;
+          for (let i = 0; i < half; i++) {
+            importedRows.push({
+              id: `portal-${seq}-${sz}-h-${i}`,
+              name: '',
+              number: '',
+              size: sz,
+              qty: 1,
+              sleeve: 'half',
+            });
+            seq++;
+          }
+          for (let i = 0; i < full; i++) {
+            importedRows.push({
+              id: `portal-${seq}-${sz}-f-${i}`,
+              name: '',
+              number: '',
+              size: sz,
+              qty: 1,
+              sleeve: 'full',
+            });
+            seq++;
+          }
+        });
+        if (importedRows.length > 0) {
+          setRecords(importedRows);
+        }
+      }
+
+      setActiveTab('order');
+      setPortalImportBanner(
+        `Loaded Order #${prefill.orderNumber || ''} (${prefill.customerName || 'Client'}) into Production Studio`
+      );
+      if (window.history?.replaceState) {
+        window.history.replaceState(null, '', window.location.pathname);
+      }
+    } catch (err) {
+      console.warn('Failed to import Order Portal prefill:', err);
+    }
+  }, []);
 
   const handleSizeDatabaseChange = (newDb: SizeDatabase) => {
     setSizeDB(newDb);
@@ -674,9 +715,7 @@ export default function WebStudio() {
             {/* Profile / Wallet Control Button */}
             {currentUser ? (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                {(currentUser.email?.toLowerCase().trim() === 'fivenest.india@gmail.com' || 
-                  currentUser.email?.toLowerCase().trim() === 'vilesh332.1@gmail.com' || 
-                  currentUser.email?.toLowerCase().trim() === 'wavredeepika9@gmail.com') && (
+                {currentUser.email?.toLowerCase().trim() === 'fivenest.india@gmail.com' && (
                   <a
                     href="/admin"
                     title="Open FiveNest Design & Financial Command Center"
@@ -819,6 +858,31 @@ export default function WebStudio() {
         </header>
 
         <section className="content-body" style={activeTab === 'designer' ? { padding: 0, height: 'calc(100vh - 53px)', overflow: 'hidden' } : undefined}>
+          {portalImportBanner && activeTab !== 'designer' && (
+            <div style={{
+              margin: '0 0 12px 0',
+              padding: '10px 14px',
+              borderRadius: '10px',
+              background: '#FFF7ED',
+              border: '1px solid #FDBA74',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              fontSize: '12px',
+              fontWeight: 700,
+              color: '#9A3412'
+            }}>
+              <span>✅ {portalImportBanner} — review roster/sizes below and adjust artwork in Step 1 if needed.</span>
+              <button
+                type="button"
+                onClick={() => setPortalImportBanner(null)}
+                style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#9A3412', fontWeight: 900, fontSize: '14px' }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
           {activeTab === 'designer' && (
             <Designer 
               designConfig={designConfig} 

@@ -1,11 +1,14 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChevronUp, ChevronDown, MoreHorizontal, Eye, CreditCard, FileText, Trash2, Package, CheckSquare, Square } from 'lucide-react';
+import {
+  ChevronUp, ChevronDown, MoreHorizontal, Eye, CreditCard, FileText, Trash2,
+  Package, CheckSquare, Square, CheckCircle2, Copy
+} from 'lucide-react';
 import { STATUS_COLORS, STATUS_LABELS, fmt } from '../../hooks/useOrderStore';
 
 const cn = (...c: (string|undefined|boolean)[]) => c.filter(Boolean).join(' ');
 
-export type RowAction = 'view' | 'edit' | 'payment' | 'invoice' | 'whatsapp' | 'delete' | 'convert' | 'duplicate';
+export type RowAction = 'view' | 'edit' | 'payment' | 'quickPay' | 'invoice' | 'whatsapp' | 'delete' | 'convert' | 'duplicate';
 
 export interface Column<T = Record<string, unknown>> {
   key: string;
@@ -31,11 +34,12 @@ const ACTION_CONFIG: Record<RowAction, { icon: React.FC<{size?: number}>, label:
   view:      { icon: Eye,          label: 'View Tax Invoice', cls: 'text-slate-700 hover:text-[#E4572E] hover:bg-orange-50' },
   edit:      { icon: FileText,     label: 'Edit Order', cls: 'text-blue-700 hover:bg-blue-50' },
   payment:   { icon: CreditCard,   label: 'Receive Payment', cls: 'text-emerald-700 hover:bg-emerald-50' },
+  quickPay:  { icon: CheckCircle2, label: 'Mark Paid (UPI)', cls: 'text-emerald-600 hover:bg-emerald-50' },
   invoice:   { icon: FileText,     label: 'View Invoice', cls: 'text-purple-700 hover:bg-purple-50' },
   whatsapp:  { icon: MoreHorizontal, label: 'Share WhatsApp' },
   delete:    { icon: Trash2,       label: 'Delete', cls: 'text-red-600 hover:bg-red-50' },
   convert:   { icon: ChevronDown,  label: 'Convert to Order' },
-  duplicate: { icon: Package,      label: 'Duplicate' },
+  duplicate: { icon: Copy,         label: 'Repeat / Duplicate', cls: 'text-indigo-700 hover:bg-indigo-50' },
 };
 
 export default function TransactionTable<T extends { id: string }>({
@@ -78,8 +82,8 @@ export default function TransactionTable<T extends { id: string }>({
     setSelected(selected.size === visible.length ? new Set() : new Set(visible.map(r => r.id)));
   };
 
-  const primaryActions = actions.filter(a => ['view','payment','delete'].includes(a));
-  const moreActions = actions.filter(a => !['view','payment','delete'].includes(a));
+  const primaryActions = actions.filter(a => ['view', 'quickPay', 'payment', 'delete'].includes(a));
+  const moreActions = actions.filter(a => !['view', 'quickPay', 'payment', 'delete'].includes(a));
 
   const renderCell = (col: Column<T>, row: T) => {
     if (col.render) return col.render(row);
@@ -172,6 +176,9 @@ export default function TransactionTable<T extends { id: string }>({
                 <td className="px-4 py-3">
                   <div className="flex items-center justify-end gap-1">
                     {primaryActions.map(a => {
+                      if (a === 'quickPay' && Number((row as Record<string, unknown>).outstanding ?? 0) <= 0) {
+                        return null;
+                      }
                       const cfg = ACTION_CONFIG[a];
                       const Icon = cfg.icon;
                       return (

@@ -4,7 +4,8 @@ import Razorpay from "razorpay";
 import Transaction from "../models/Transaction.js";
 import License from "../models/License.js";
 import { sendLicenseEmail } from "../services/emailService.js";
-import { requireAuth } from '../middleware/auth.js';
+import { requireAuth, isOwnerUser } from '../middleware/auth.js';
+import { PLAN_CONFIG } from "../config/plans.js";
 
 const router = express.Router();
 
@@ -33,8 +34,9 @@ const getMaxDevices = (planId) => {
  * @route POST /api/payment/create-link
  * @desc Create a Razorpay payment link for hosted checkout with GPay / UPI Autopay support
  */
-router.post("/create-link", async (req, res) => {
-  const { amount, email, phone, planName, planId, billingCycle, returnUrl } = req.body;
+router.post("/create-link", requireAuth, async (req, res) => {
+  const { amount, phone, planName, planId, billingCycle, returnUrl } = req.body;
+  const email = (req.user.email || req.body.email || "").toLowerCase().trim();
 
   if (!amount || !email || !phone || !planId || !planName) {
     return res.status(400).json({ error: "Missing required checkout parameters." });
@@ -165,14 +167,65 @@ export const fulfillOrder = async ({ paymentId, orderId, email, phone, planId, p
  * @desc Fulfill order manually or on Success page redirect to guarantee license key email delivery
  */
 router.post("/fulfill-order", requireAuth, async (req, res) => {
-  const { paymentId, orderId, email, phone, planId, planName, amount } = req.body;
+  const { paymentId, orderId, email, phone, planId, planName } = req.body;
 
   if (!email || !planId) {
     return res.status(400).json({ error: "Missing required fulfillment parameter: email and planId." });
   }
 
+  const callerIsOwner = isOwnerUser(req.user);
+  const callerEmail = (req.user.email || "").toLowerCase().trim();
+  const targetEmail = email.toLowerCase().trim();
+
+  if (!callerIsOwner && callerEmail !== targetEmail) {
+    return res.status(403).json({ error: "Access denied. You can only fulfill orders for your own account." });
+  }
+
   try {
-    const result = await fulfillOrder({ paymentId, orderId, email, phone, planId, planName, amount });
+    let verifiedAmount = 0;
+
+    if (!callerIsOwner) {
+      if (!paymentId) {
+        return res.status(400).json({ error: "A valid Razorpay paymentId is required to fulfill an order." });
+      }
+      const razorpay = getRazorpayInstance();
+      const payment = await razorpay.payments.fetch(paymentId);
+
+      if (!payment || payment.status !== "captured") {
+        return res.status(400).json({ error: "Payment has not been captured by Razorpay." });
+      }
+      if (orderId && payment.order_id && payment.order_id !== orderId) {
+        return res.status(400).json({ error: "Payment does not match the specified order." });
+      }
+
+      const plan = PLAN_CONFIG[planId.toLowerCase().trim()];
+      if (!plan) {
+        return res.status(400).json({ error: "Invalid planId." });
+      }
+
+      verifiedAmount = Number((payment.amount / 100).toFixed(2));
+      const minExpected = Math.min(plan.monthlyPrice || 0, plan.yearlyPrice || 0);
+      if (verifiedAmount < minExpected) {
+        return res.status(400).json({ error: `Paid amount (₹${verifiedAmount}) is less than the plan price (₹${minExpected}).` });
+      }
+
+      const paidEmail = (payment.notes?.email || payment.email || "").toLowerCase().trim();
+      if (paidEmail && paidEmail !== callerEmail) {
+        return res.status(403).json({ error: "Payment email does not match authenticated user." });
+      }
+    } else {
+      verifiedAmount = Number(req.body.amount) || 0;
+    }
+
+    const result = await fulfillOrder({
+      paymentId,
+      orderId,
+      email: targetEmail,
+      phone,
+      planId,
+      planName,
+      amount: verifiedAmount
+    });
     return res.status(200).json(result);
   } catch (error) {
     console.error("Fulfill order error:", error);
@@ -201,7 +254,9 @@ router.post("/webhook", async (req, res) => {
       .update(rawBody)
       .digest("hex");
 
-    if (signature !== expectedSignature) {
+    const sigBuf = Buffer.from(String(signature));
+    const expBuf = Buffer.from(expectedSignature);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
       console.warn("Webhook verification failed: Signature mismatch.");
       return res.status(400).send("Signature verification failed.");
     }
@@ -223,7 +278,7 @@ router.post("/webhook", async (req, res) => {
       const planName = notes.planName || "Starter";
       const paymentId = paymentEntity.id;
       const orderId = paymentEntity.order_id || (linkEntity ? linkEntity.id : "N/A");
-      const amount = paymentEntity.amount / 100; // Convert Paisa back to INR
+      const amount = Number((Number(paymentEntity.amount) / 100).toFixed(2)); // Convert Paisa back to INR
 
       // --- WEB STUDIO WALLET RECHARGE WEBHOOK PROCESSING ---
       if (notes.purpose === "web_studio_recharge" || notes.type === "web_studio_recharge") {
@@ -277,6 +332,24 @@ router.post("/webhook", async (req, res) => {
           return res.status(500).send("Failed to load credits into wallet.");
         }
 
+        // 3. Upsert wallet balance in Supabase if webhook arrived before verify-studio-payment
+        try {
+          const { data: currentW } = await supabaseAdmin
+            .from("wallet")
+            .select("balance")
+            .eq("user_id", userId)
+            .maybeSingle();
+
+          const existingBal = currentW?.balance ? parseFloat(currentW.balance) : 0;
+          const finalBal = Math.round((existingBal + amount) * 100) / 100;
+
+          await supabaseAdmin
+            .from("wallet")
+            .upsert({ user_id: userId, balance: finalBal, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+        } catch (wErr) {
+          console.warn("Webhook wallet balance upsert warning:", wErr);
+        }
+
         console.log(`Successfully completed Web Studio wallet recharge of ₹${amount} for user UUID ${userId}`);
         return res.status(200).json({ success: true, message: "Web Studio balance recharged successfully." });
       }
@@ -301,12 +374,14 @@ router.post("/webhook", async (req, res) => {
  * @route POST /api/payment/create-studio-order
  * @desc Create a Razorpay Order ID for Web Studio wallet credit topups
  */
-router.post("/create-studio-order", async (req, res) => {
-  const { amount, userId, email } = req.body;
+router.post("/create-studio-order", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const email = (req.user.email || "").toLowerCase().trim();
+  const { amount } = req.body;
   const numAmount = Number(amount);
 
-  if (!amount || !userId || isNaN(numAmount) || numAmount <= 0) {
-    return res.status(400).json({ error: "Missing or invalid checkout parameters (amount, userId)." });
+  if (!amount || !userId || !Number.isFinite(numAmount) || numAmount < 1) {
+    return res.status(400).json({ error: "Missing or invalid checkout parameters (minimum ₹1)." });
   }
 
   if (numAmount > 50000) {
@@ -323,7 +398,7 @@ router.post("/create-studio-order", async (req, res) => {
         purpose: "web_studio_recharge",
         type: "web_studio_recharge",
         userId: userId,
-        email: email || ""
+        email: email
       }
     };
 
@@ -342,31 +417,60 @@ router.post("/create-studio-order", async (req, res) => {
 
 /**
  * @route POST /api/payment/verify-studio-payment
- * @desc Verify Razorpay payment signature on backend and credit wallet immediately
+ * @desc Verify Razorpay signature + fetch authoritative captured amount from Razorpay API and credit wallet
  */
-router.post("/verify-studio-payment", async (req, res) => {
-  const { razorpay_order_id, razorpay_payment_id, razorpay_signature, userId, amount } = req.body;
-  const numAmount = Number(amount);
+router.post("/verify-studio-payment", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
 
-  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature || !userId || !amount || isNaN(numAmount) || numAmount <= 0) {
+  if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature || !userId) {
     return res.status(400).json({ error: "Missing required verification parameters." });
   }
 
-  if (numAmount > 50000) {
-    return res.status(400).json({ error: "Recharge amount cannot exceed ₹50,000/- INR." });
-  }
-
   try {
-    // 1. Verify Razorpay Signature
+    // 1. Verify Razorpay HMAC Signature (timing-safe comparison)
     const secret = process.env.RAZORPAY_KEY_SECRET || "placeholder_secret";
     const generated_signature = crypto
       .createHmac("sha256", secret)
       .update(razorpay_order_id + "|" + razorpay_payment_id)
       .digest("hex");
 
-    if (generated_signature !== razorpay_signature) {
+    const sigBuf = Buffer.from(String(razorpay_signature));
+    const genBuf = Buffer.from(generated_signature);
+    if (sigBuf.length !== genBuf.length || !crypto.timingSafeEqual(sigBuf, genBuf)) {
       console.warn("Payment verification failed: Signature mismatch.");
       return res.status(400).json({ error: "Signature verification failed." });
+    }
+
+    // 2. Fetch authoritative payment & order details directly from Razorpay API (never trust client req.body.amount)
+    const razorpay = getRazorpayInstance();
+    const payment = await razorpay.payments.fetch(razorpay_payment_id);
+
+    if (!payment || payment.status !== "captured") {
+      return res.status(400).json({ error: `Payment status is '${payment?.status || "unknown"}', expected 'captured'.` });
+    }
+
+    if (payment.order_id && payment.order_id !== razorpay_order_id) {
+      return res.status(400).json({ error: "Payment order ID mismatch." });
+    }
+
+    if (payment.currency && payment.currency !== "INR") {
+      return res.status(400).json({ error: "Unsupported currency." });
+    }
+
+    // Verify the order belongs to the authenticated user
+    let orderOwnerId = payment.notes?.userId;
+    if (!orderOwnerId) {
+      const order = await razorpay.orders.fetch(razorpay_order_id);
+      orderOwnerId = order?.notes?.userId;
+    }
+    if (orderOwnerId && orderOwnerId !== userId) {
+      return res.status(403).json({ error: "Payment order does not belong to authenticated user." });
+    }
+
+    const verifiedAmount = Number((Number(payment.amount) / 100).toFixed(2));
+    if (!Number.isFinite(verifiedAmount) || verifiedAmount <= 0 || verifiedAmount > 50000) {
+      return res.status(400).json({ error: "Invalid payment amount reported by gateway." });
     }
 
     const { supabaseAdmin } = await import("../config/supabase.js");
@@ -374,12 +478,12 @@ router.post("/verify-studio-payment", async (req, res) => {
       return res.status(500).json({ error: "Supabase keys (SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY) are not configured on your backend Render/Vercel server. Please add them in your environment variables dashboard." });
     }
 
-    // 2. Log transaction in Supabase
+    // 3. Log transaction in Supabase (unique constraint on razorpay_payment_id prevents double-credit)
     const { data: wt, error: wtErr } = await supabaseAdmin
       .from("wallet_transactions")
       .insert({
         user_id: userId,
-        amount: amount,
+        amount: verifiedAmount,
         razorpay_order_id: razorpay_order_id,
         razorpay_payment_id: razorpay_payment_id,
         razorpay_signature: razorpay_signature,
@@ -389,20 +493,30 @@ router.post("/verify-studio-payment", async (req, res) => {
       .single();
 
     if (wtErr) {
-      if (wtErr.code === "23505") { // Unique constraint violation (already processed by webhook or frontend)
+      if (wtErr.code === "23505") { // Unique constraint violation (already processed by webhook or previous call)
         console.log(`Web Studio transaction ${razorpay_payment_id} already processed.`);
-        return res.status(200).json({ success: true, message: "Transaction already processed." });
+        const { data: existingW } = await supabaseAdmin
+          .from("wallet")
+          .select("balance")
+          .eq("user_id", userId)
+          .maybeSingle();
+        return res.status(200).json({
+          success: true,
+          message: "Transaction already processed.",
+          creditedAmount: verifiedAmount,
+          newBalance: existingW?.balance ? parseFloat(existingW.balance) : undefined
+        });
       }
       console.error("Failed to insert wallet_transaction in verification:", wtErr);
       return res.status(500).json({ error: "Failed to log transaction in database." });
     }
 
-    // 3. Log credit ledger topup
+    // 4. Log credit ledger topup
     const { error: ctErr } = await supabaseAdmin
       .from("credit_transactions")
       .insert({
         user_id: userId,
-        amount: amount,
+        amount: verifiedAmount,
         transaction_type: "topup",
         description: `Razorpay wallet recharge (Payment ID: ${razorpay_payment_id})`
       });
@@ -412,8 +526,8 @@ router.post("/verify-studio-payment", async (req, res) => {
       return res.status(500).json({ error: "Failed to update wallet balance in database." });
     }
 
-    // 4. Direct wallet balance upsert via supabaseAdmin (guarantees balance is saved)
-    let finalBal = numAmount;
+    // 5. Direct wallet balance upsert via supabaseAdmin using gateway-verified amount
+    let finalBal = verifiedAmount;
     try {
       const { data: currentW } = await supabaseAdmin
         .from("wallet")
@@ -422,7 +536,7 @@ router.post("/verify-studio-payment", async (req, res) => {
         .maybeSingle();
 
       const existingBal = currentW?.balance ? parseFloat(currentW.balance) : 0;
-      finalBal = Math.round((existingBal + numAmount) * 100) / 100;
+      finalBal = Math.round((existingBal + verifiedAmount) * 100) / 100;
 
       await supabaseAdmin
         .from("wallet")
@@ -431,8 +545,13 @@ router.post("/verify-studio-payment", async (req, res) => {
       console.warn("Direct wallet update warning:", wErr);
     }
 
-    console.log(`Successfully verified and completed Web Studio wallet recharge of ₹${amount} for user UUID ${userId}, balance: ₹${finalBal}`);
-    return res.status(200).json({ success: true, message: "Payment verified and wallet credited.", newBalance: finalBal });
+    console.log(`Successfully verified and completed Web Studio wallet recharge of ₹${verifiedAmount} for user UUID ${userId}, balance: ₹${finalBal}`);
+    return res.status(200).json({
+      success: true,
+      message: "Payment verified and wallet credited.",
+      creditedAmount: verifiedAmount,
+      newBalance: finalBal
+    });
 
   } catch (error) {
     console.error("Error verifying payment on backend:", error);

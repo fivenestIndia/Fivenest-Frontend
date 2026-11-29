@@ -3,8 +3,9 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   X, Printer, MessageSquare, CheckCircle2, Clock, AlertCircle,
   Building2, Camera, Download, Check, Edit3, Loader2, Copy,
-  CreditCard, Landmark, FileText, Sparkles
+  CreditCard, Landmark, FileText, Sparkles, Shirt
 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import html2canvas from 'html2canvas';
 import { ManufacturerOrder, Customer, CHEST_SIZES, fmt } from '../../hooks/useOrderStore';
 import {
@@ -22,14 +23,22 @@ interface Props {
 
 export default function JobSheetModal({ order, customer, onClose, onEdit, onReceivePayment }: Props) {
   const sheetRef = useRef<HTMLDivElement>(null);
+  const navigate = useNavigate();
 
   // Company Profile state (persisted to localStorage)
   const [company, setCompany] = useState<CompanyProfile>(getCompanyProfile);
   const [showCompanyModal, setShowCompanyModal] = useState(false);
 
-  // Sharing states
+  // Sharing & layout states
   const [isGeneratingSS, setIsGeneratingSS] = useState(false);
   const [shareSuccessToast, setShareSuccessToast] = useState<string | null>(null);
+  const [printLayout, setPrintLayout] = useState<'a4' | 'a5' | 'thermal'>('a4');
+
+  useEffect(() => {
+    const syncProfile = () => setCompany(getCompanyProfile());
+    window.addEventListener('fn_company_profile_updated', syncProfile);
+    return () => window.removeEventListener('fn_company_profile_updated', syncProfile);
+  }, []);
 
   useEffect(() => {
     if (shareSuccessToast) {
@@ -241,6 +250,32 @@ export default function JobSheetModal({ order, customer, onClose, onEdit, onRece
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {/* Open in Production Studio */}
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    const prefill = {
+                      orderNumber: order.orderNumber || '',
+                      customerName: customer?.businessName || customer?.name || '',
+                      phone: customer?.whatsapp || customer?.phone || '',
+                      fabric: order.fabric || '',
+                      printDetails: order.printDetails || '',
+                      sizeQuantities: order.sizeQuantities || {},
+                      createdAt: new Date().toISOString(),
+                    };
+                    localStorage.setItem('fn_studio_prefill_order', JSON.stringify(prefill));
+                  } catch {}
+                  onClose();
+                  navigate('/studio?prefill=order');
+                }}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-50 border border-orange-200 text-xs font-bold text-[#E4572E] hover:bg-orange-100 transition-all shadow-2xs"
+                title="Open this order & its size quantities directly in Production Studio"
+              >
+                <Shirt size={13} />
+                <span>Open in Studio</span>
+              </button>
+
               {/* Company & Bank Profile Button */}
               <button
                 type="button"
@@ -264,6 +299,22 @@ export default function JobSheetModal({ order, customer, onClose, onEdit, onRece
                 </button>
               )}
 
+              {/* Print Format Switcher (A4 / A5 / 80mm) */}
+              <div className="inline-flex items-center rounded-xl border border-[#E8E4DE] bg-[#FAF8F5] p-0.5 text-[11px] font-bold">
+                {(['a4', 'a5', 'thermal'] as const).map(fmtMode => (
+                  <button
+                    key={fmtMode}
+                    type="button"
+                    onClick={() => setPrintLayout(fmtMode)}
+                    className={`px-2 py-1 rounded-lg uppercase transition-all ${
+                      printLayout === fmtMode ? 'bg-white shadow-2xs text-[#E4572E]' : 'text-[#71717A] hover:text-[#171717]'
+                    }`}
+                  >
+                    {fmtMode === 'thermal' ? '80mm' : fmtMode}
+                  </button>
+                ))}
+              </div>
+
               {/* Print Button */}
               <button
                 type="button"
@@ -271,7 +322,7 @@ export default function JobSheetModal({ order, customer, onClose, onEdit, onRece
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-[#E8E4DE] bg-white text-xs font-bold text-[#171717] hover:bg-gray-50 transition-all shadow-2xs"
               >
                 <Printer size={13} />
-                <span>Print (A4)</span>
+                <span>Print ({printLayout === 'thermal' ? '80mm' : printLayout.toUpperCase()})</span>
               </button>
 
               {/* Download Screenshot */}
@@ -333,11 +384,17 @@ export default function JobSheetModal({ order, customer, onClose, onEdit, onRece
           {/* ── Printable Invoice Document Container ────────────────────────── */}
           <div className="flex-1 overflow-y-auto p-4 sm:p-6 print:p-0 print:overflow-visible bg-[#F8F7F4] print:bg-white">
             
-            {/* The A4 / Standard Professional Invoice Document */}
+            {/* The A4 / A5 / 80mm Professional Invoice Document */}
             <div
               ref={sheetRef}
               id="printable-job-sheet"
-              className="bg-white border-2 border-slate-900 max-w-[850px] mx-auto p-6 sm:p-8 font-sans text-slate-900 shadow-md print:shadow-none print:border-2 print:border-slate-900 print:p-6 print:m-0"
+              className={`bg-white border-2 border-slate-900 mx-auto text-slate-900 shadow-md print:shadow-none print:border-2 print:border-slate-900 print:m-0 ${
+                printLayout === 'thermal'
+                  ? 'max-w-[350px] p-3.5 font-mono text-[11px]'
+                  : printLayout === 'a5'
+                    ? 'max-w-[580px] p-4 sm:p-5 font-sans text-xs print:p-4'
+                    : 'max-w-[850px] p-6 sm:p-8 font-sans print:p-6'
+              }`}
             >
               {/* ── 1. TAX INVOICE HEADER: Company Profile & Document Title ──── */}
               <div className="border-b-2 border-slate-900 pb-4 mb-4 flex flex-col sm:flex-row justify-between items-start gap-4">

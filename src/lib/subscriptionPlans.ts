@@ -266,28 +266,15 @@ export function canAccessOrderPortal(
 
   const email = user.email.toLowerCase().trim();
   const WHITELISTED_ADMINS = [
-    'fivenest.india@gmail.com',
-    'vilesh332.1@gmail.com',
-    'wavredeepika9@gmail.com'
+    'fivenest.india@gmail.com'
   ];
 
   if (WHITELISTED_ADMINS.includes(email)) {
     return true;
   }
 
-  // 1. Check wallet balance: if >= ₹5,000, automatically unlock Order Portal!
-  let balance = typeof user.balance === 'number' ? user.balance : undefined;
-  if (balance === undefined && typeof window !== 'undefined') {
-    try {
-      const activeStr = localStorage.getItem('fivenest_active_user');
-      if (activeStr) {
-        const parsed = JSON.parse(activeStr);
-        if (parsed.email?.toLowerCase().trim() === email && typeof parsed.balance === 'number') {
-          balance = parsed.balance;
-        }
-      }
-    } catch {}
-  }
+  // 1. Check verified wallet balance: if >= ₹5,000, automatically unlock Order Portal!
+  const balance = typeof user.balance === 'number' ? user.balance : undefined;
   if (typeof balance === 'number' && balance >= ORDER_PORTAL_MIN_PLAN_AMOUNT) {
     return true;
   }

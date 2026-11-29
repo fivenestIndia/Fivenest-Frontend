@@ -1,15 +1,15 @@
 import express from "express";
 import { supabaseAdmin } from "../config/supabase.js";
 import mongoose from "mongoose";
-import { optionalAuth } from '../middleware/auth.js';
+import { requireAuth } from '../middleware/auth.js';
 
 const router = express.Router();
 
-const MAX_CLOUD_PRESETS = 3;
+const MAX_CLOUD_PRESETS = 10;
 const PRESET_VALIDITY_DAYS = 3;
 const PRESET_VALIDITY_MS = PRESET_VALIDITY_DAYS * 24 * 60 * 60 * 1000; // 3 days (72 hours)
 
-// Helper: Filter out presets older than 3 days (auto-vanish) and enforce max 3
+// Helper: Filter out presets older than 3 days (auto-vanish) and enforce max limit
 const cleanAndFilterPresets = (presets) => {
   if (!Array.isArray(presets)) return [];
   const now = Date.now();
@@ -35,7 +35,7 @@ const cleanAndFilterPresets = (presets) => {
     }
   });
 
-  // Enforce maximum 3 presets (keep the newest 3)
+  // Enforce maximum presets (keep the newest)
   return valid.slice(-MAX_CLOUD_PRESETS);
 };
 
@@ -44,7 +44,7 @@ const designPresetSchema = new mongoose.Schema(
   {
     userId: { type: String, index: true },
     email: { type: String, index: true, lowercase: true, trim: true },
-    presets: { type: mongoose.Schema.Types.Mixed, required: true }, // Array of DesignPresetItem (Max 3, 3 days TTL)
+    presets: { type: mongoose.Schema.Types.Mixed, required: true }, // Array of DesignPresetItem
     updatedAt: { type: Date, default: Date.now },
   },
   { timestamps: true }
@@ -54,14 +54,14 @@ const MongoDesignPreset = mongoose.models.DesignPreset || mongoose.model("Design
 
 /**
  * @route GET /api/presets/store
- * @desc Retrieve design presets from Supabase (or MongoDB backup), filtering expired (> 3 days) and max 3
+ * @desc Retrieve design presets from Supabase (or MongoDB backup), filtering expired (> 3 days)
  */
-router.get("/store", optionalAuth, async (req, res) => {
-  const userId = req.user?.id || req.query.userId;
-  const email = req.user?.email || req.query.email;
+router.get("/store", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const email = (req.user.email || "").toLowerCase().trim();
 
   if (!userId && !email) {
-    return res.status(400).json({ success: false, message: "Missing userId or email." });
+    return res.status(400).json({ success: false, message: "Authenticated user identity missing." });
   }
 
   try {
@@ -112,11 +112,11 @@ router.get("/store", optionalAuth, async (req, res) => {
 
 /**
  * @route POST /api/presets/store
- * @desc Save design presets (Max 3 on cloud, auto-expire after 3 days)
+ * @desc Save design presets (auto-expire after 3 days)
  */
-router.post("/store", optionalAuth, async (req, res) => {
-  const userId = req.user?.id || req.body.userId;
-  const email = req.user?.email || req.body.email;
+router.post("/store", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const email = (req.user.email || "").toLowerCase().trim();
   const rawPresets = req.body.presets;
 
   if (!rawPresets || !Array.isArray(rawPresets)) {
@@ -124,7 +124,7 @@ router.post("/store", optionalAuth, async (req, res) => {
   }
 
   if (!userId && !email) {
-    return res.status(400).json({ success: false, message: "Missing userId or email." });
+    return res.status(400).json({ success: false, message: "Authenticated user identity missing." });
   }
 
   // Filter expired (> 3 days) and enforce max 3 cloud presets

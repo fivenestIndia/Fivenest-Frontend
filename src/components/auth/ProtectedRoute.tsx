@@ -13,27 +13,12 @@ const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ children }) => {
   useEffect(() => {
     const checkAuth = async () => {
       try {
-        // Check Supabase session first
+        // Check live Supabase session strictly
         const { data: { session } } = await supabase.auth.getSession();
-        if (session) {
+        if (session?.user) {
           setIsAuthenticated(true);
           setLoading(false);
           return;
-        }
-
-        // Fallback: check localStorage for active user (for offline/demo modes)
-        const storedUser = localStorage.getItem('fivenest_active_user');
-        if (storedUser) {
-          try {
-            const user = JSON.parse(storedUser);
-            if (user && user.email) {
-              setIsAuthenticated(true);
-              setLoading(false);
-              return;
-            }
-          } catch (e) {
-            // Invalid stored user
-          }
         }
 
         setIsAuthenticated(false);

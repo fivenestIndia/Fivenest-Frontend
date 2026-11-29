@@ -5,7 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { supabase } from './supabaseClient';
-import type { OrderStore, Customer, ManufacturerOrder, DesignerBill, PrintingOrder, PrintingGood, Payment, Quotation, FactoryExpense } from '../hooks/useOrderStore';
+import type { OrderStore } from '../hooks/useOrderStore';
 
 async function getAuthToken(): Promise<string | null> {
   try {
@@ -60,69 +60,43 @@ export async function getActiveUserContext(): Promise<{ userId?: string; email?:
     // Ignore auth fetch failure
   }
 
-  // Fallback to active user session in localStorage
-  try {
-    const activeStr = localStorage.getItem('fivenest_active_user');
-    if (activeStr) {
-      const parsed = JSON.parse(activeStr);
-      if (parsed?.id || parsed?.email) {
-        return {
-          userId: parsed.id,
-          email: parsed.email
-        };
-      }
-    }
-  } catch (e) {}
-
   return null;
 }
 
+function mergeListById<T extends { id: string; updatedAt?: string }>(
+  localList: T[] | undefined,
+  remoteList: T[] | undefined,
+  preferRemote = false
+): T[] {
+  const map = new Map<string, T>();
+  (remoteList || []).forEach(item => {
+    if (item && item.id) map.set(item.id, item);
+  });
+  (localList || []).forEach(localItem => {
+    if (!localItem || !localItem.id) return;
+    const remoteItem = map.get(localItem.id);
+    if (!remoteItem) {
+      map.set(localItem.id, localItem);
+      return;
+    }
+    if (localItem.updatedAt && remoteItem.updatedAt) {
+      const lTime = Date.parse(localItem.updatedAt) || 0;
+      const rTime = Date.parse(remoteItem.updatedAt) || 0;
+      map.set(localItem.id, rTime >= lTime ? remoteItem : localItem);
+      return;
+    }
+    map.set(localItem.id, preferRemote ? remoteItem : localItem);
+  });
+  return Array.from(map.values());
+}
+
 /**
- * Merge local and remote stores without duplicate entries
+ * Merge local and remote stores without duplicate entries.
+ * Respects updatedAt timestamps and preferRemote when loading from live Supabase cloud.
  */
-export function mergeOrderStores(local: OrderStore, remote: OrderStore): OrderStore {
+export function mergeOrderStores(local: OrderStore, remote: OrderStore, preferRemote = false): OrderStore {
   if (!remote) return local;
   if (!local) return remote;
-
-  // Merge customers
-  const custMap = new Map<string, Customer>();
-  (remote.customers || []).forEach(c => c && c.id && custMap.set(c.id, c));
-  (local.customers || []).forEach(c => c && c.id && custMap.set(c.id, c));
-
-  // Merge manufacturer orders
-  const mfgMap = new Map<string, ManufacturerOrder>();
-  (remote.manufacturerOrders || []).forEach(o => o && o.id && mfgMap.set(o.id, o));
-  (local.manufacturerOrders || []).forEach(o => o && o.id && mfgMap.set(o.id, o));
-
-  // Merge designer bills
-  const dsgMap = new Map<string, DesignerBill>();
-  (remote.designerBills || []).forEach(b => b && b.id && dsgMap.set(b.id, b));
-  (local.designerBills || []).forEach(b => b && b.id && dsgMap.set(b.id, b));
-
-  // Merge printing orders
-  const prtMap = new Map<string, PrintingOrder>();
-  (remote.printingOrders || []).forEach(p => p && p.id && prtMap.set(p.id, p));
-  (local.printingOrders || []).forEach(p => p && p.id && prtMap.set(p.id, p));
-
-  // Merge payments
-  const payMap = new Map<string, Payment>();
-  (remote.payments || []).forEach(p => p && p.id && payMap.set(p.id, p));
-  (local.payments || []).forEach(p => p && p.id && payMap.set(p.id, p));
-
-  // Merge factory expenses
-  const expMap = new Map<string, FactoryExpense>();
-  (remote.factoryExpenses || []).forEach(e => e && e.id && expMap.set(e.id, e));
-  (local.factoryExpenses || []).forEach(e => e && e.id && expMap.set(e.id, e));
-
-  // Merge quotations
-  const quoMap = new Map<string, Quotation>();
-  (remote.quotations || []).forEach(q => q && q.id && quoMap.set(q.id, q));
-  (local.quotations || []).forEach(q => q && q.id && quoMap.set(q.id, q));
-
-  // Merge printing goods
-  const goodsMap = new Map<string, PrintingGood>();
-  (remote.printingGoods || []).forEach(g => g && g.id && goodsMap.set(g.id, g));
-  (local.printingGoods || []).forEach(g => g && g.id && goodsMap.set(g.id, g));
 
   // Counters take max
   const counters = {
@@ -132,18 +106,26 @@ export function mergeOrderStores(local: OrderStore, remote: OrderStore): OrderSt
     pay: Math.max(local.counters?.pay || 0, remote.counters?.pay || 0),
     quo: Math.max(local.counters?.quo || 0, remote.counters?.quo || 0),
     exp: Math.max(local.counters?.exp || 0, remote.counters?.exp || 0),
+    dc: Math.max(local.counters?.dc || 0, remote.counters?.dc || 0),
   };
 
+  const mergedGoods = mergeListById(local.printingGoods, remote.printingGoods, preferRemote);
+  const mergedStock = mergeListById(local.rawMaterials, remote.rawMaterials, preferRemote);
+
   return {
-    customers: Array.from(custMap.values()),
-    manufacturerOrders: Array.from(mfgMap.values()),
-    designerBills: Array.from(dsgMap.values()),
-    printingOrders: Array.from(prtMap.values()),
-    printingServices: local.printingServices || remote.printingServices,
-    printingGoods: goodsMap.size > 0 ? Array.from(goodsMap.values()) : local.printingGoods,
-    payments: Array.from(payMap.values()),
-    factoryExpenses: Array.from(expMap.values()),
-    quotations: Array.from(quoMap.values()),
+    customers: mergeListById(local.customers, remote.customers, preferRemote),
+    manufacturerOrders: mergeListById(local.manufacturerOrders, remote.manufacturerOrders, preferRemote),
+    designerBills: mergeListById(local.designerBills, remote.designerBills, preferRemote),
+    printingOrders: mergeListById(local.printingOrders, remote.printingOrders, preferRemote),
+    printingServices: (preferRemote && remote.printingServices?.length) ? remote.printingServices : (local.printingServices || remote.printingServices),
+    printingGoods: mergedGoods.length > 0 ? mergedGoods : (remote.printingGoods || local.printingGoods),
+    payments: mergeListById(local.payments, remote.payments, preferRemote),
+    factoryExpenses: mergeListById(local.factoryExpenses, remote.factoryExpenses, preferRemote),
+    quotations: mergeListById(local.quotations, remote.quotations, preferRemote),
+    deliveryChallans: mergeListById(local.deliveryChallans, remote.deliveryChallans, preferRemote),
+    karigars: mergeListById(local.karigars, remote.karigars, preferRemote),
+    karigarLogs: mergeListById(local.karigarLogs, remote.karigarLogs, preferRemote),
+    rawMaterials: mergedStock.length > 0 ? mergedStock : (remote.rawMaterials || local.rawMaterials),
     counters
   };
 }

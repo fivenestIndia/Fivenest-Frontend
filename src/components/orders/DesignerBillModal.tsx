@@ -38,6 +38,12 @@ export default function DesignerBillModal({
   const [shareSuccessToast, setShareSuccessToast] = useState<string | null>(null);
 
   useEffect(() => {
+    const syncProfile = () => setCompany(getCompanyProfile());
+    window.addEventListener('fn_company_profile_updated', syncProfile);
+    return () => window.removeEventListener('fn_company_profile_updated', syncProfile);
+  }, []);
+
+  useEffect(() => {
     if (shareSuccessToast) {
       const t = setTimeout(() => setShareSuccessToast(null), 5000);
       return () => clearTimeout(t);

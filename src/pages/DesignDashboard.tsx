@@ -44,11 +44,9 @@ import {
   TrialClaimRecord 
 } from '../lib/trialManager';
 
-// Authorized admin accounts list
+// Exclusive authorized owner account
 export const AUTHORIZED_ADMIN_EMAILS = [
-  'fivenest.india@gmail.com',
-  'vilesh332.1@gmail.com',
-  'wavredeepika9@gmail.com'
+  'fivenest.india@gmail.com'
 ];
 
 const GoogleIcon = () => (
@@ -75,7 +73,7 @@ const GoogleIcon = () => (
 export const isAuthorizedAdmin = (email?: string | null): boolean => {
   if (!email) return false;
   const clean = email.toLowerCase().trim();
-  return AUTHORIZED_ADMIN_EMAILS.some(admin => admin.toLowerCase().trim() === clean);
+  return clean === 'fivenest.india@gmail.com';
 };
 
 interface RazorpayPayment {
@@ -114,7 +112,18 @@ interface CreditTransaction {
 export default function DesignDashboard() {
   const [sessionUser, setSessionUser] = useState<{ email: string; id?: string; name?: string } | null>(null);
   const [loadingAuth, setLoadingAuth] = useState<boolean>(true);
-  const [activeTab, setActiveTab] = useState<'payments' | 'trials' | 'users' | 'exports'>('trials');
+  const [activeTab, setActiveTab] = useState<'payments' | 'trials' | 'users' | 'exports' | 'security'>('trials');
+
+  // Owner 2FA (Supabase TOTP MFA) & Audit Log States
+  const [mfaChallengeRequired, setMfaChallengeRequired] = useState<boolean>(false);
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null);
+  const [mfaFactors, setMfaFactors] = useState<any[]>([]);
+  const [mfaCode, setMfaCode] = useState<string>('');
+  const [mfaBusy, setMfaBusy] = useState<boolean>(false);
+  const [mfaError, setMfaError] = useState<string | null>(null);
+  const [enrollData, setEnrollData] = useState<{ id: string; qr: string; secret: string } | null>(null);
+  const [auditLogs, setAuditLogs] = useState<any[]>([]);
+  const [loadingAuditLogs, setLoadingAuditLogs] = useState<boolean>(false);
 
   // Trial Claims state
   const [trialClaims, setTrialClaims] = useState<TrialClaimRecord[]>([]);
@@ -226,16 +235,20 @@ export default function DesignDashboard() {
     return () => subscription.unsubscribe();
   }, []);
 
+  const getAdminAuthHeaders = async (): Promise<Record<string, string> | null> => {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.access_token) return null;
+    return { 'Authorization': `Bearer ${session.access_token}` };
+  };
+
   // 2. Fetch Razorpay live payments from backend
   const fetchLivePayments = async () => {
     if (!sessionUser || !isAuthorizedAdmin(sessionUser.email)) return;
     setLoadingPayments(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/api/admin/live-payments?adminEmail=${encodeURIComponent(sessionUser.email)}`, {
-        headers: {
-          'x-admin-email': sessionUser.email
-        }
-      });
+      const headers = await getAdminAuthHeaders();
+      if (!headers) return;
+      const res = await fetch(`${API_BASE_URL}/api/admin/live-payments`, { headers });
       if (res.ok) {
         const data = await res.json();
         setPayments(data.payments || []);
@@ -253,42 +266,22 @@ export default function DesignDashboard() {
     }
   };
 
-  // 3. Fetch User Accounts & Wallets via Backend Supabase Admin (bypasses browser RLS)
+  // 3. Fetch User Accounts & Wallets via Verified Owner Backend Endpoint
   const fetchUsersAndWallets = async () => {
     if (!sessionUser || !isAuthorizedAdmin(sessionUser.email)) return;
     setLoadingUsers(true);
     try {
-      // 1. Try secure backend endpoint first
-      const res = await fetch(`${API_BASE_URL}/api/admin/users-wallets?adminEmail=${encodeURIComponent(sessionUser.email)}`);
+      const headers = await getAdminAuthHeaders();
+      if (!headers) return;
+      const res = await fetch(`${API_BASE_URL}/api/admin/users-wallets`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.users)) {
           setUsers(data.users);
           return;
         }
-      }
-
-      // 2. Client-side fallback if backend endpoint unreachable
-      const { data: profiles, error: pErr } = await supabase
-        .from('profiles')
-        .select('id, name, created_at');
-
-      const { data: wallets, error: wErr } = await supabase
-        .from('wallet')
-        .select('user_id, balance, updated_at');
-
-      if (!pErr && profiles) {
-        const walletMap = new Map((wallets || []).map(w => [w.user_id, parseFloat(w.balance) || 0]));
-        
-        const accounts: UserAccount[] = profiles.map(p => ({
-          id: p.id,
-          name: p.name || 'Client',
-          email: p.id === sessionUser.id ? sessionUser.email : `${(p.name || 'user').toLowerCase().replace(/\s+/g, '')}@fivenest.in`,
-          balance: walletMap.get(p.id) || 0.00,
-          createdAt: p.created_at
-        }));
-
-        setUsers(accounts);
+      } else {
+        console.warn("Failed to fetch users-wallets:", await res.text());
       }
     } catch (e) {
       console.error("Error fetching users:", e);
@@ -297,30 +290,22 @@ export default function DesignDashboard() {
     }
   };
 
-  // 4. Fetch Credit & Export Transactions via Backend Supabase Admin
+  // 4. Fetch Credit & Export Transactions via Verified Owner Backend Endpoint
   const fetchTransactions = async () => {
     if (!sessionUser || !isAuthorizedAdmin(sessionUser.email)) return;
     setLoadingTransactions(true);
     try {
-      // 1. Try backend endpoint first
-      const res = await fetch(`${API_BASE_URL}/api/admin/ledger?adminEmail=${encodeURIComponent(sessionUser.email)}`);
+      const headers = await getAdminAuthHeaders();
+      if (!headers) return;
+      const res = await fetch(`${API_BASE_URL}/api/admin/ledger`, { headers });
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.transactions)) {
           setTransactions(data.transactions);
           return;
         }
-      }
-
-      // 2. Client-side fallback
-      const { data, error } = await supabase
-        .from('credit_transactions')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(100);
-
-      if (!error && data) {
-        setTransactions(data);
+      } else {
+        console.warn("Failed to fetch admin ledger:", await res.text());
       }
     } catch (e) {
       console.error("Error fetching transactions:", e);
@@ -346,12 +331,167 @@ export default function DesignDashboard() {
     }
   };
 
-  useEffect(() => {
-    if (sessionUser && isAuthorizedAdmin(sessionUser.email)) {
+  // 6. Fetch Owner Audit Logs
+  const fetchAuditLogs = async () => {
+    if (!sessionUser || !isAuthorizedAdmin(sessionUser.email)) return;
+    setLoadingAuditLogs(true);
+    try {
+      const headers = await getAdminAuthHeaders();
+      if (!headers) return;
+      const res = await fetch(`${API_BASE_URL}/api/admin/audit-logs`, { headers });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && Array.isArray(data.logs)) {
+          setAuditLogs(data.logs);
+        }
+      }
+    } catch (e) {
+      console.warn('Error fetching audit logs:', e);
+    } finally {
+      setLoadingAuditLogs(false);
+    }
+  };
+
+  // 7. Check & Manage Owner 2FA (Supabase TOTP MFA)
+  const refreshMfaStatus = async (): Promise<boolean> => {
+    try {
+      const { data: aalData } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+      const { data: factorData } = await supabase.auth.mfa.listFactors();
+      const verifiedFactors = (factorData?.totp || []).filter((f: any) => f.status === 'verified');
+      setMfaFactors(verifiedFactors);
+
+      if (aalData && aalData.nextLevel === 'aal2' && aalData.currentLevel !== 'aal2' && verifiedFactors.length > 0) {
+        setMfaFactorId(verifiedFactors[0].id);
+        setMfaChallengeRequired(true);
+        return true; // MFA challenge required before showing dashboard
+      }
+      setMfaChallengeRequired(false);
+      setMfaFactorId(verifiedFactors[0]?.id || null);
+      return false;
+    } catch {
+      setMfaChallengeRequired(false);
+      return false;
+    }
+  };
+
+  const handleVerifyMfaChallenge = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mfaFactorId || !mfaCode.trim()) return;
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const { data: challengeData, error: cErr } = await supabase.auth.mfa.challenge({ factorId: mfaFactorId });
+      if (cErr) throw cErr;
+
+      const { error: vErr } = await supabase.auth.mfa.verify({
+        factorId: mfaFactorId,
+        challengeId: challengeData.id,
+        code: mfaCode.trim()
+      });
+      if (vErr) throw vErr;
+
+      setMfaCode('');
+      setMfaChallengeRequired(false);
+      toast.success('2FA verified! Welcome back, Primary Owner.');
       fetchLivePayments();
       fetchUsersAndWallets();
       fetchTransactions();
       fetchTrials();
+      fetchAuditLogs();
+    } catch (err: any) {
+      setMfaError(err?.message || 'Invalid 6-digit authenticator code.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleStartMfaEnroll = async () => {
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const { data, error } = await supabase.auth.mfa.enroll({
+        factorType: 'totp',
+        friendlyName: `FiveNest Owner (${new Date().toISOString().slice(0, 10)})`
+      });
+      if (error) throw error;
+      setEnrollData({
+        id: data.id,
+        qr: data.totp.qr_code,
+        secret: data.totp.secret
+      });
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to start 2FA setup.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleConfirmMfaEnroll = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!enrollData || !mfaCode.trim()) return;
+    setMfaBusy(true);
+    setMfaError(null);
+    try {
+      const { data: chData, error: cErr } = await supabase.auth.mfa.challenge({ factorId: enrollData.id });
+      if (cErr) throw cErr;
+
+      const { error: vErr } = await supabase.auth.mfa.verify({
+        factorId: enrollData.id,
+        challengeId: chData.id,
+        code: mfaCode.trim()
+      });
+      if (vErr) throw vErr;
+
+      setEnrollData(null);
+      setMfaCode('');
+      await refreshMfaStatus();
+      toast.success('Authenticator App 2FA is now active on fivenest.india@gmail.com!');
+    } catch (err: any) {
+      setMfaError(err?.message || 'Verification code invalid. Please try again.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleDisableMfa = async (factorId: string) => {
+    if (!confirm('Disable Authenticator App 2FA on fivenest.india@gmail.com?')) return;
+    setMfaBusy(true);
+    try {
+      const { error } = await supabase.auth.mfa.unenroll({ factorId });
+      if (error) throw error;
+      await refreshMfaStatus();
+      toast.info('2FA factor removed.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to disable 2FA.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  const handleSignOutOtherDevices = async () => {
+    setMfaBusy(true);
+    try {
+      const { error } = await supabase.auth.signOut({ scope: 'others' });
+      if (error) throw error;
+      toast.success('All other logged-in devices have been signed out immediately.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to revoke other device sessions.');
+    } finally {
+      setMfaBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (sessionUser && isAuthorizedAdmin(sessionUser.email)) {
+      refreshMfaStatus().then((needsChallenge) => {
+        if (!needsChallenge) {
+          fetchLivePayments();
+          fetchUsersAndWallets();
+          fetchTransactions();
+          fetchTrials();
+          fetchAuditLogs();
+        }
+      });
     }
   }, [sessionUser]);
 
@@ -551,12 +691,19 @@ export default function DesignDashboard() {
 
     setIsSavingWallet(true);
     try {
-      // 1. Call Backend Admin Endpoint with service-role permissions
+      const authHeaders = await getAdminAuthHeaders();
+      if (!authHeaders) {
+        throw new Error('Owner authentication session expired. Please sign in again.');
+      }
+
+      // 1. Call Verified Backend Owner Endpoint with service-role permissions
       const res = await fetch(`${API_BASE_URL}/api/admin/adjust-wallet`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        },
         body: JSON.stringify({
-          adminEmail: sessionUser.email,
           targetUserId: editingUser.id,
           targetEmail: editingUser.email,
           newBalance: newBal,
@@ -568,16 +715,6 @@ export default function DesignDashboard() {
       if (!res.ok || !result.success) {
         throw new Error(result.error || 'Server failed to update wallet in database.');
       }
-
-      // 2. Also attempt direct client log if permitted
-      try {
-        await supabase.from('credit_transactions').insert({
-          user_id: editingUser.id,
-          amount: Math.abs(newBal - editingUser.balance),
-          transaction_type: newBal >= editingUser.balance ? 'admin_credit' : 'admin_debit',
-          description: editNote.trim() || `Manual wallet adjustment by ${sessionUser.email} (Set to ₹${newBal.toFixed(2)})`
-        });
-      } catch {}
 
       toast.success(`Updated ${editingUser.name}'s wallet to ₹${newBal.toFixed(2)}`);
       setEditingUser(null);
@@ -603,10 +740,19 @@ export default function DesignDashboard() {
     }
 
     try {
+      const authHeaders = await getAdminAuthHeaders();
+      if (!authHeaders) {
+        toast.error('Owner authentication session expired. Please sign in again.');
+        return;
+      }
+
       const res = await fetch(`${API_BASE_URL}/api/admin/wipe-test-wallets`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ adminEmail: sessionUser.email })
+        headers: {
+          'Content-Type': 'application/json',
+          ...authHeaders
+        },
+        body: JSON.stringify({})
       });
 
       const data = await res.json();
@@ -753,12 +899,65 @@ export default function DesignDashboard() {
 
                 <div className="pt-2 text-center">
                   <span className="text-[11px] text-gray-500">
-                    Whitelisted accounts: fivenest.india@gmail.com, vilesh332.1@gmail.com, wavredeepika9@gmail.com
+                    Authorized Owner Only: fivenest.india@gmail.com
                   </span>
                 </div>
               </form>
             </div>
           )}
+        </div>
+      </div>
+    );
+  }
+
+  if (mfaChallengeRequired) {
+    return (
+      <div className="min-h-screen bg-[#070A12] text-white flex items-center justify-center p-4 font-sans relative overflow-hidden">
+        <div className="absolute top-1/4 left-1/2 -translate-x-1/2 w-[500px] h-[500px] bg-emerald-500/10 rounded-full blur-[120px] pointer-events-none" />
+        <div className="w-full max-w-md bg-[#0F1422] border border-white/10 rounded-2xl p-8 relative z-10 shadow-2xl">
+          <div className="flex items-center justify-center w-14 h-14 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 mx-auto mb-5">
+            <ShieldCheck size={30} />
+          </div>
+          <div className="text-center mb-6">
+            <h1 className="text-xl font-black text-white mb-1">2FA Verification Required</h1>
+            <p className="text-xs text-gray-400">
+              Enter the 6-digit code from your Authenticator App for <span className="text-white font-mono">{sessionUser.email}</span>
+            </p>
+          </div>
+          <form onSubmit={handleVerifyMfaChallenge} className="space-y-4">
+            {mfaError && (
+              <div className="p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-xs font-medium">
+                {mfaError}
+              </div>
+            )}
+            <input
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              maxLength={6}
+              autoFocus
+              required
+              placeholder="000000"
+              value={mfaCode}
+              onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              className="w-full px-4 py-3 bg-black/40 border border-white/15 rounded-xl text-white font-mono text-center text-2xl tracking-[0.4em] focus:outline-none focus:border-emerald-400 transition-all"
+            />
+            <button
+              type="submit"
+              disabled={mfaBusy || mfaCode.length !== 6}
+              className="w-full py-3 bg-gradient-to-r from-emerald-500 to-teal-500 text-black font-extrabold rounded-xl shadow-lg hover:opacity-95 transition-all text-sm flex items-center justify-center gap-2 disabled:opacity-50"
+            >
+              {mfaBusy ? <RefreshCw size={16} className="animate-spin" /> : <Lock size={16} />}
+              <span>{mfaBusy ? 'Verifying Code...' : 'Verify & Unlock Command Center'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="w-full py-2 text-xs text-gray-400 hover:text-white transition-colors"
+            >
+              Sign Out
+            </button>
+          </form>
         </div>
       </div>
     );
@@ -964,6 +1163,25 @@ export default function DesignDashboard() {
               <Receipt size={15} />
               Studio Ledger ({transactions.length})
             </button>
+            <button
+              onClick={() => {
+                setActiveTab('security');
+                fetchAuditLogs();
+              }}
+              className={`px-4 py-2 rounded-lg text-xs font-extrabold transition-all flex items-center gap-2 ${
+                activeTab === 'security' 
+                  ? 'bg-gradient-to-r from-[#E4572E] to-[#EA580C] text-white shadow-md' 
+                  : 'text-gray-400 hover:text-white'
+              }`}
+            >
+              <ShieldCheck size={15} />
+              <span>Security & Audit</span>
+              {mfaFactors.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 text-[10px] font-black">
+                  2FA
+                </span>
+              )}
+            </button>
           </div>
 
           <div className="flex items-center gap-2.5 w-full sm:w-auto">
@@ -984,6 +1202,7 @@ export default function DesignDashboard() {
                 fetchUsersAndWallets();
                 fetchTransactions();
                 fetchTrials();
+                fetchAuditLogs();
                 toast.info("Refreshed live transaction and account data");
               }}
               className="px-3.5 py-2 bg-white/5 hover:bg-white/10 text-white border border-white/10 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer"
@@ -1638,6 +1857,237 @@ export default function DesignDashboard() {
                   )}
                 </tbody>
               </table>
+            </div>
+          </div>
+        )}
+
+        {/* ── TAB 5: SECURITY, 2FA & OWNER AUDIT TRAIL ── */}
+        {activeTab === 'security' && (
+          <div className="space-y-6">
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {/* 2FA Authenticator Card */}
+              <div className="bg-[#0F1422] border border-white/10 rounded-2xl p-6 shadow-2xl">
+                <div className="flex items-start justify-between gap-4 mb-4">
+                  <div>
+                    <h2 className="text-lg font-black text-white flex items-center gap-2">
+                      <ShieldCheck size={20} className="text-emerald-400" />
+                      Owner 2-Factor Authentication (2FA)
+                    </h2>
+                    <p className="text-xs text-gray-400 mt-1">
+                      Require a 6-digit Authenticator App code whenever <span className="text-white font-mono">fivenest.india@gmail.com</span> accesses the Command Center from any device.
+                    </p>
+                  </div>
+                  <span className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border ${
+                    mfaFactors.length > 0
+                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
+                  }`}>
+                    {mfaFactors.length > 0 ? '2FA Active' : 'Not Configured'}
+                  </span>
+                </div>
+
+                {mfaFactors.length > 0 ? (
+                  <div className="space-y-3">
+                    {mfaFactors.map((factor: any) => (
+                      <div key={factor.id} className="flex items-center justify-between p-3.5 bg-black/40 border border-emerald-500/20 rounded-xl">
+                        <div>
+                          <div className="text-sm font-bold text-white">{factor.friendly_name || 'Authenticator App (TOTP)'}</div>
+                          <div className="text-[11px] text-emerald-400 font-mono mt-0.5">Status: Verified • Cross-Device Protected</div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDisableMfa(factor.id)}
+                          disabled={mfaBusy}
+                          className="px-3 py-1.5 bg-red-500/10 hover:bg-red-500/20 text-red-400 border border-red-500/30 rounded-lg text-xs font-bold transition-colors disabled:opacity-50"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : enrollData ? (
+                  <form onSubmit={handleConfirmMfaEnroll} className="space-y-4 bg-black/40 border border-white/10 rounded-xl p-4">
+                    <p className="text-xs text-gray-300 font-semibold">
+                      1. Scan this QR code in Google Authenticator, Authy, or 1Password:
+                    </p>
+                    <div className="flex flex-col sm:flex-row items-center gap-4">
+                      <div className="bg-white p-2.5 rounded-xl shrink-0">
+                        <img src={enrollData.qr} alt="2FA QR Code" className="w-36 h-36" />
+                      </div>
+                      <div className="text-xs text-gray-400 space-y-2 min-w-0">
+                        <div>Or enter setup key manually:</div>
+                        <div className="font-mono text-white bg-black/60 px-2.5 py-1.5 rounded-lg border border-white/10 break-all select-all">
+                          {enrollData.secret}
+                        </div>
+                      </div>
+                    </div>
+                    {mfaError && (
+                      <div className="p-2.5 bg-red-500/10 border border-red-500/30 rounded-lg text-red-400 text-xs">{mfaError}</div>
+                    )}
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-300 uppercase tracking-wider mb-1.5">
+                        2. Enter 6-Digit Verification Code
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          pattern="[0-9]*"
+                          maxLength={6}
+                          required
+                          placeholder="123456"
+                          value={mfaCode}
+                          onChange={(e) => setMfaCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          className="flex-1 px-3.5 py-2 bg-black/50 border border-white/15 rounded-xl text-white font-mono text-base tracking-[0.25em] focus:outline-none focus:border-[#E4572E]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={mfaBusy || mfaCode.length !== 6}
+                          className="px-4 py-2 bg-emerald-500 hover:bg-emerald-400 text-black font-extrabold rounded-xl text-xs disabled:opacity-50"
+                        >
+                          {mfaBusy ? 'Verifying...' : 'Activate 2FA'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => { setEnrollData(null); setMfaCode(''); setMfaError(null); }}
+                          className="px-3 py-2 bg-white/10 hover:bg-white/15 text-gray-300 font-bold rounded-xl text-xs"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleStartMfaEnroll}
+                    disabled={mfaBusy}
+                    className="w-full py-3 bg-gradient-to-r from-[#E4572E] to-[#EA580C] text-white font-extrabold rounded-xl text-xs shadow-lg shadow-[#E4572E]/20 hover:opacity-95 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
+                  >
+                    <Lock size={15} />
+                    <span>{mfaBusy ? 'Preparing Setup...' : 'Enable Authenticator App 2FA Now'}</span>
+                  </button>
+                )}
+              </div>
+
+              {/* Device Session Control Card */}
+              <div className="bg-[#0F1422] border border-white/10 rounded-2xl p-6 shadow-2xl flex flex-col justify-between">
+                <div>
+                  <h2 className="text-lg font-black text-white flex items-center gap-2">
+                    <Lock size={20} className="text-[#E4572E]" />
+                    Multi-Device Session Control
+                  </h2>
+                  <p className="text-xs text-gray-400 mt-1 leading-relaxed">
+                    Access works seamlessly from any authorized laptop, phone, or browser where <span className="text-white font-mono">fivenest.india@gmail.com</span> signs in. If you ever leave a session open on another computer, revoke it immediately below.
+                  </p>
+                  <div className="mt-4 p-3.5 bg-black/40 border border-white/10 rounded-xl text-xs space-y-1.5">
+                    <div className="flex justify-between">
+                      <span className="text-gray-400">Exclusive Owner:</span>
+                      <span className="text-white font-mono font-bold">fivenest.india@gmail.com</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-gray-400">Company & UPI Sync:</span>
+                      <span className="text-emerald-400 font-bold">Cloud Synced Across Devices</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-gray-400">2FA Status:</span>
+                      <span className={mfaFactors.length > 0 ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
+                        {mfaFactors.length > 0 ? 'TOTP Enforced' : 'Recommended (Click Left)'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-5 flex flex-col sm:flex-row gap-3">
+                  <button
+                    type="button"
+                    onClick={handleSignOutOtherDevices}
+                    disabled={mfaBusy}
+                    className="flex-1 py-2.5 px-4 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-extrabold transition-all disabled:opacity-50"
+                  >
+                    Sign Out All Other Devices
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await supabase.auth.signOut({ scope: 'global' });
+                      localStorage.removeItem('fivenest_active_user');
+                      setSessionUser(null);
+                      toast.info('Signed out from ALL devices.');
+                    }}
+                    className="py-2.5 px-4 bg-red-500/15 hover:bg-red-500/25 text-red-400 border border-red-500/30 rounded-xl text-xs font-extrabold transition-all"
+                  >
+                    Sign Out Everywhere
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Owner Audit Log Table */}
+            <div className="bg-[#0F1422] border border-white/10 rounded-2xl overflow-hidden shadow-2xl">
+              <div className="p-5 border-b border-white/10 flex items-center justify-between">
+                <div>
+                  <h2 className="text-lg font-black text-white flex items-center gap-2">
+                    <Clock size={18} className="text-[#E4572E]" />
+                    Owner Modification Audit Log
+                  </h2>
+                  <p className="text-xs text-gray-400 mt-0.5">
+                    Every wallet adjustment, test wipe, and trial approval recorded with IP address, browser, and timestamp
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={fetchAuditLogs}
+                  className="px-3 py-1.5 bg-white/5 hover:bg-white/10 border border-white/10 rounded-lg text-xs font-bold text-white flex items-center gap-1.5"
+                >
+                  <RefreshCw size={13} className={loadingAuditLogs ? 'animate-spin' : ''} />
+                  <span>Reload Logs</span>
+                </button>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="bg-black/40 border-b border-white/10 text-[11px] font-bold uppercase tracking-wider text-gray-400">
+                      <th className="py-3 px-4">Time</th>
+                      <th className="py-3 px-4">Action</th>
+                      <th className="py-3 px-4">Target</th>
+                      <th className="py-3 px-4">IP Address</th>
+                      <th className="py-3 px-4">Device / Browser</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5">
+                    {loadingAuditLogs ? (
+                      <tr>
+                        <td colSpan={5} className="text-center py-10 text-gray-400">Loading audit logs...</td>
+                      </tr>
+                    ) : auditLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="text-center py-10 text-gray-400">
+                          No owner actions logged yet. Wallet edits, wipes, and trial decisions will appear here automatically.
+                        </td>
+                      </tr>
+                    ) : (
+                      auditLogs.map((log: any, idx: number) => (
+                        <tr key={log.id || idx} className="hover:bg-white/[0.02]">
+                          <td className="py-3 px-4 text-gray-300 whitespace-nowrap">
+                            {new Date(log.created_at).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' })}
+                          </td>
+                          <td className="py-3 px-4">
+                            <span className="px-2 py-0.5 rounded-full text-[10px] font-black uppercase bg-[#E4572E]/15 text-[#E4572E] border border-[#E4572E]/30">
+                              {log.action}
+                            </span>
+                          </td>
+                          <td className="py-3 px-4 font-mono text-white">{log.target || '—'}</td>
+                          <td className="py-3 px-4 font-mono text-gray-400">{log.ip_address || 'Unknown'}</td>
+                          <td className="py-3 px-4 text-gray-400 max-w-xs truncate" title={log.user_agent || ''}>
+                            {log.user_agent || '—'}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

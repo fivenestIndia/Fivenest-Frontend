@@ -23,10 +23,11 @@ const MongoSizeEditor = mongoose.models.SizeEditor || mongoose.model("SizeEditor
  * @desc Retrieve size editor data from Supabase (or MongoDB backup)
  */
 router.get("/store", requireAuth, async (req, res) => {
-  const { userId, email } = req.query;
+  const userId = req.user.id;
+  const email = (req.user.email || "").toLowerCase().trim();
 
   if (!userId && !email) {
-    return res.status(400).json({ success: false, message: "Missing userId or email." });
+    return res.status(400).json({ success: false, message: "Authenticated user identity missing." });
   }
 
   try {
@@ -73,7 +74,9 @@ router.get("/store", requireAuth, async (req, res) => {
  * @desc Save size editor data into Supabase and MongoDB
  */
 router.post("/store", requireAuth, async (req, res) => {
-  const { userId, email, sizesData } = req.body;
+  const userId = req.user.id;
+  const email = (req.user.email || "").toLowerCase().trim();
+  const { sizesData } = req.body;
 
   if (!sizesData) {
     return res.status(400).json({ success: false, message: "Missing sizesData." });

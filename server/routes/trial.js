@@ -4,7 +4,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import TrialClaim from "../models/TrialClaim.js";
-import { isAuthorizedAdmin } from "./admin.js";
+import { requireAuth, requireOwner, OWNER_EMAIL, logAdminAudit } from "../middleware/auth.js";
 import { supabaseAdmin } from "../config/supabase.js";
 
 const router = express.Router();
@@ -248,11 +248,11 @@ async function saveClaimToStore(claim) {
  * @route POST /api/trial/apply
  * @desc Submit business details for ₹500 Free Trial Offer
  */
-router.post("/apply", async (req, res) => {
+router.post("/apply", requireAuth, async (req, res) => {
   try {
+    const userId = req.user.id;
+    const cleanEmail = (req.user.email || "").toLowerCase().trim();
     const {
-      userId,
-      userEmail,
       businessName,
       ownerName,
       mobile,
@@ -262,11 +262,10 @@ router.post("/apply", async (req, res) => {
       deviceFingerprint
     } = req.body;
 
-    if (!userEmail || !businessName || !mobile || !ownerName) {
+    if (!cleanEmail || !businessName || !mobile || !ownerName) {
       return res.status(400).json({ error: "Email, business name, owner name, and mobile number are required." });
     }
 
-    const cleanEmail = userEmail.toLowerCase().trim();
     const cleanMobile = mobile.trim();
     const normalizedPhone = cleanPhone(cleanMobile);
     const clientIp = req.headers["x-forwarded-for"] || req.socket.remoteAddress || "";
@@ -406,14 +405,13 @@ router.post("/apply", async (req, res) => {
  * @route GET /api/trial/status
  * @desc Get current user's trial offer status and check expiration
  */
-router.get("/status", async (req, res) => {
+router.get("/status", requireAuth, async (req, res) => {
   try {
-    const { userEmail, userId } = req.query;
-    if (!userEmail && !userId) {
-      return res.status(400).json({ error: "userEmail or userId is required" });
+    const cleanEmail = (req.user.email || "").toLowerCase().trim();
+    if (!cleanEmail) {
+      return res.status(400).json({ error: "Authenticated user email is required" });
     }
 
-    const cleanEmail = (userEmail || "").toLowerCase().trim();
     let claim = await findClaimByEmail(cleanEmail);
 
     if (!claim) {
@@ -463,14 +461,16 @@ router.get("/status", async (req, res) => {
  * @route POST /api/trial/deduct
  * @desc Deduct promotional credits for an export
  */
-router.post("/deduct", async (req, res) => {
+router.post("/deduct", requireAuth, async (req, res) => {
   try {
-    const { userEmail, amount, description } = req.body;
-    if (!userEmail || !amount) {
-      return res.status(400).json({ error: "userEmail and amount are required" });
+    const cleanEmail = (req.user.email || "").toLowerCase().trim();
+    const { amount, description } = req.body;
+    const numAmount = Number(amount);
+    if (!cleanEmail || !amount || !Number.isFinite(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ error: "Valid positive deduction amount is required" });
     }
 
-    const claim = await findClaimByEmail(userEmail.toLowerCase().trim());
+    const claim = await findClaimByEmail(cleanEmail);
     if (!claim || (claim.stage !== "approved_stage1" && claim.stage !== "active_full_trial")) {
       return res.status(400).json({ error: "No active promotional balance found for this user." });
     }
@@ -519,11 +519,7 @@ router.post("/deduct", async (req, res) => {
  * @route GET /api/trial/admin/all
  * @desc Get all trial claims with filter, risk flags, and decision history
  */
-router.get("/admin/all", async (req, res) => {
-  const requesterEmail = req.query.adminEmail || req.headers["x-admin-email"];
-  if (!requesterEmail || !isAuthorizedAdmin(requesterEmail)) {
-    return res.status(403).json({ error: "Access denied. Admin authorization required." });
-  }
+router.get("/admin/all", requireOwner, async (req, res) => {
 
   try {
     const claims = Array.from(new Set(claimsCache.values())).sort(
@@ -557,12 +553,9 @@ router.get("/admin/all", async (req, res) => {
  * @route POST /api/trial/admin/decision
  * @desc Admin action on a trial claim: approve_stage1, approve_stage2_onboarding, fast_track_full, request_clarification, reject
  */
-router.post("/admin/decision", async (req, res) => {
-  const { adminEmail, claimId, action, note, customAmount } = req.body;
-
-  if (!adminEmail || !isAuthorizedAdmin(adminEmail)) {
-    return res.status(403).json({ error: "Access denied. Only authorized admins can review trial claims." });
-  }
+router.post("/admin/decision", requireOwner, async (req, res) => {
+  const adminEmail = (req.user.email || OWNER_EMAIL).toLowerCase().trim();
+  const { claimId, action, note, customAmount } = req.body;
 
   if (!claimId || !action) {
     return res.status(400).json({ error: "claimId and action are required." });
@@ -708,6 +701,13 @@ router.post("/admin/decision", async (req, res) => {
     }
 
     await saveClaimToStore(claim);
+
+    await logAdminAudit(req, `trial_${action}`, claim.userEmail, {
+      claimId: claim.id,
+      businessName: claim.businessName,
+      customAmount,
+      note
+    });
 
     return res.status(200).json({
       success: true,

@@ -34,6 +34,7 @@ function AddCustomerDrawer({
     gstin: '', billingAddress: '', shippingAddress: '', state: '',
     customerType: 'direct' as Customer['customerType'],
     openingBalance: 0, openingBalanceDate: new Date().toISOString().slice(0, 10),
+    creditLimit: 0, creditDays: 15,
     notes: '',
   };
   const [form, setForm] = useState(INIT);
@@ -128,6 +129,23 @@ function AddCustomerDrawer({
               <label className="text-xs font-semibold text-[#52525B] uppercase tracking-wider mb-1 block">As of Date</label>
               <input type="date" value={form.openingBalanceDate}
                 onChange={e => set('openingBalanceDate', e.target.value)}
+                className="w-full px-3 py-2.5 rounded-xl border border-[#E8E4DE] text-sm focus:outline-none focus:border-[#E4572E]"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-xs font-semibold text-[#52525B] uppercase tracking-wider mb-1 block">Credit Limit (₹, 0=None)</label>
+              <input type="number" min="0" value={form.creditLimit || ''} placeholder="e.g. 50000"
+                onChange={e => set('creditLimit', parseFloat(e.target.value)||0)}
+                className="w-full px-3 py-2.5 rounded-xl border border-[#E8E4DE] text-sm focus:outline-none focus:border-[#E4572E]"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-[#52525B] uppercase tracking-wider mb-1 block">Credit Period (Days)</label>
+              <input type="number" min="0" value={form.creditDays || ''} placeholder="15"
+                onChange={e => set('creditDays', parseInt(e.target.value)||0)}
                 className="w-full px-3 py-2.5 rounded-xl border border-[#E8E4DE] text-sm focus:outline-none focus:border-[#E4572E]"
               />
             </div>

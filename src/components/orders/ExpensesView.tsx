@@ -2,7 +2,8 @@ import React, { useState, useMemo } from 'react';
 import { motion } from 'framer-motion';
 import {
   Plus, Search, Download, Trash2, Edit, Zap, Building2, Users,
-  Scissors, Wrench, IndianRupee, Calendar, Filter, ArrowDownRight, Tag
+  Scissors, Wrench, IndianRupee, Calendar, Filter, ArrowDownRight, Tag,
+  PieChart, TrendingUp, ArrowRight
 } from 'lucide-react';
 import {
   useOrderStore,
@@ -10,6 +11,7 @@ import {
   ExpenseCategory,
   EXPENSE_CATEGORY_LABELS,
   EXPENSE_CATEGORY_COLORS,
+  computeOrderProfitBreakdown,
   fmt
 } from '../../hooks/useOrderStore';
 
@@ -17,14 +19,21 @@ interface Props {
   store: ReturnType<typeof useOrderStore>;
   onNewExpense: () => void;
   onEditExpense: (expense: FactoryExpense) => void;
+  onOpenOrderProfit?: () => void;
 }
 
-export default function ExpensesView({ store, onNewExpense, onEditExpense }: Props) {
+export default function ExpensesView({ store, onNewExpense, onEditExpense, onOpenOrderProfit }: Props) {
   const [search, setSearch] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedMonth, setSelectedMonth] = useState<string>('all');
 
   const expenses = store.state.factoryExpenses || [];
+
+  // Monthly % split of Factory Expenses across orders of THAT month only
+  const { rows: allProfitRows, monthBuckets } = useMemo(
+    () => computeOrderProfitBreakdown(store.state),
+    [store.state]
+  );
 
   // Available months from recorded expenses
   const availableMonths = useMemo(() => {
@@ -34,13 +43,24 @@ export default function ExpensesView({ store, onNewExpense, onEditExpense }: Pro
         set.add(e.date.slice(0, 7));
       }
     });
+    Object.keys(monthBuckets).forEach(mk => set.add(mk));
     // Add current month if not present
     set.add(new Date().toISOString().slice(0, 7));
     return Array.from(set).sort().reverse();
-  }, [expenses]);
+  }, [expenses, monthBuckets]);
 
   // Current month key
   const thisMonthKey = new Date().toISOString().slice(0, 7);
+  const splitMonthKey = selectedMonth === 'all' ? thisMonthKey : selectedMonth;
+  const splitBucket = monthBuckets[splitMonthKey] || { monthKey: splitMonthKey, totalExpenses: 0, totalRevenue: 0, orderCount: 0 };
+  const splitMonthOrders = useMemo(
+    () => allProfitRows.filter(r => r.monthKey === splitMonthKey),
+    [allProfitRows, splitMonthKey]
+  );
+  const splitMonthLabel = useMemo(() => {
+    const d = new Date(`${splitMonthKey}-01T00:00:00`);
+    return !isNaN(d.getTime()) ? d.toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }) : splitMonthKey;
+  }, [splitMonthKey]);
 
   // Financial calculations
   const totalAllTime = useMemo(() => expenses.reduce((s, e) => s + e.amount, 0), [expenses]);
@@ -221,9 +241,9 @@ export default function ExpensesView({ store, onNewExpense, onEditExpense }: Pro
           </select>
         </div>
 
-        {/* Buttons */}
-        <div className="flex items-center gap-2 shrink-0">
-          {filtered.length > 0 && (
+        {/* Export Button */}
+        {filtered.length > 0 && (
+          <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={handleExportCSV}
               className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#E8E4DE] bg-white text-xs font-bold text-[#52525B] hover:bg-[#FAF8F5] transition-all cursor-pointer"
@@ -231,16 +251,8 @@ export default function ExpensesView({ store, onNewExpense, onEditExpense }: Pro
               <Download size={14} />
               <span>Export CSV</span>
             </button>
-          )}
-
-          <button
-            onClick={onNewExpense}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-amber-500 to-[#E4572E] text-white text-xs sm:text-sm font-black shadow-md shadow-amber-500/25 hover:shadow-lg hover:scale-[1.02] active:scale-95 transition-all cursor-pointer"
-          >
-            <Plus size={16} className="stroke-[3]" />
-            <span>+ Add Factory Expense</span>
-          </button>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* ── Expenses Table ── */}
@@ -360,6 +372,96 @@ export default function ExpensesView({ store, onNewExpense, onEditExpense }: Pro
                         <Plus size={14} /> Add First Factory Expense
                       </button>
                     </div>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* ── Monthly Factory Expense % Auto-Allocation Across Orders (That Month Only) ── */}
+      <div className="bg-white border border-[#E8E4DE] rounded-2xl overflow-hidden shadow-xs">
+        <div className="px-5 py-4 border-b border-[#E8E4DE] bg-gradient-to-r from-amber-50/70 via-[#FAF8F5] to-white flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <span className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+              <PieChart size={18} />
+            </span>
+            <div>
+              <h3 className="text-sm font-black text-[#171717]">
+                Monthly Factory Expense % Split — {splitMonthLabel} Only
+              </h3>
+              <p className="text-xs text-[#71717A]">
+                {splitMonthLabel} expenses ({fmt(splitBucket.totalExpenses)}) are automatically divided % wise across {splitMonthOrders.length} active order{splitMonthOrders.length === 1 ? '' : 's'} of {splitMonthLabel} only.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <div className="text-right">
+              <span className="text-[10px] font-bold uppercase text-[#71717A] block">Month Pool / Revenue</span>
+              <span className="text-xs font-black text-[#171717]">
+                {fmt(splitBucket.totalExpenses)} <span className="text-[#A1A1AA]">/</span> {fmt(splitBucket.totalRevenue)}
+              </span>
+            </div>
+            {onOpenOrderProfit && (
+              <button
+                type="button"
+                onClick={onOpenOrderProfit}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#171717] hover:bg-[#E4572E] text-white text-xs font-bold transition-colors cursor-pointer"
+              >
+                <TrendingUp size={13} />
+                <span>Individual Order Profit</span>
+                <ArrowRight size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left border-collapse">
+            <thead>
+              <tr className="border-b border-[#E8E4DE] bg-[#FAF8F5] text-[10px] font-black uppercase tracking-wider text-[#71717A]">
+                <th className="px-5 py-3">Order # / Dept</th>
+                <th className="px-5 py-3">Customer / Party</th>
+                <th className="px-5 py-3">Date</th>
+                <th className="px-5 py-3 text-right">Order Value</th>
+                <th className="px-5 py-3 w-48">Expense Share % ({splitMonthLabel})</th>
+                <th className="px-5 py-3 text-right">Allocated Factory Exp</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#F5F3EF]">
+              {splitMonthOrders.map(row => (
+                <tr key={row.id} className="hover:bg-[#FAF8F5] transition-colors">
+                  <td className="px-5 py-3">
+                    <span className="font-mono text-xs font-black text-[#171717] block">{row.orderNumber}</span>
+                    <span className="text-[10px] font-bold uppercase text-[#71717A]">{row.orderType}</span>
+                  </td>
+                  <td className="px-5 py-3 text-xs font-bold text-[#171717]">{row.customerName}</td>
+                  <td className="px-5 py-3 text-xs text-[#71717A]">{row.date}</td>
+                  <td className="px-5 py-3 text-right font-mono text-xs font-bold text-[#171717]">{fmt(row.revenue)}</td>
+                  <td className="px-5 py-3">
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 h-2 bg-[#F0EDE8] rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-amber-500 rounded-full"
+                          style={{ width: `${Math.min(100, Math.max(2, row.factorySharePct))}%` }}
+                        />
+                      </div>
+                      <span className="font-mono text-xs font-black text-amber-800 w-14 text-right">
+                        {row.factorySharePct.toFixed(1)}%
+                      </span>
+                    </div>
+                  </td>
+                  <td className="px-5 py-3 text-right font-mono text-xs font-black text-rose-600">
+                    {fmt(row.allocatedFactoryExpense)}
+                  </td>
+                </tr>
+              ))}
+              {splitMonthOrders.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-5 py-8 text-center text-xs text-[#71717A]">
+                    No active orders found in {splitMonthLabel} to divide factory expenses across. Switch month above to inspect another month.
                   </td>
                 </tr>
               )}

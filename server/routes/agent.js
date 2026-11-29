@@ -94,7 +94,7 @@ Output a flat, high-resolution 22 x 30 inch rectangular artwork specification an
  * @desc    Converts a jersey mockup/concept into 300 DPI print-ready sublimation specs & panel vector layout
  * @access  Public
  */
-router.post("/convert-to-print", async (req, res) => {
+router.post("/convert-to-print", requireAuth, async (req, res) => {
   try {
     const { designName, sport, size, dpi, colorSpace, mockupDescription } = req.body;
 
@@ -133,9 +133,9 @@ Execute all 4 Pre-Press steps and produce the flat 2D 22x30 inch 300 DPI Print S
 /**
  * @route   POST /api/agent/generate-design
  * @desc    Specialized prompt helper for Jersey & Graphic design concepts
- * @access  Public
+ * @access  Private
  */
-router.post("/generate-design", async (req, res) => {
+router.post("/generate-design", requireAuth, async (req, res) => {
   try {
     const { theme, colors, sport } = req.body;
 
@@ -159,9 +159,9 @@ router.post("/generate-design", async (req, res) => {
 /**
  * @route   POST /api/agent/contact-support
  * @desc    Submit a customer support inquiry and get instant AI resolution + ticket confirmation
- * @access  Public
+ * @access  Private
  */
-router.post("/contact-support", async (req, res) => {
+router.post("/contact-support", requireAuth, async (req, res) => {
   try {
     const { name, email, issue, message } = req.body;
 

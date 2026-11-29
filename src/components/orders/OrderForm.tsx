@@ -6,7 +6,8 @@ import {
 } from 'lucide-react';
 import {
   useOrderStore, ManufacturerOrder, Customer, CHEST_SIZES,
-  PAYMENT_MODES, PAYMENT_MODE_LABELS, PaymentMode, StageStatus, fmt
+  PAYMENT_MODES, PAYMENT_MODE_LABELS, PaymentMode, StageStatus, fmt,
+  getCustomerCreditAlert
 } from '../../hooks/useOrderStore';
 
 const cn = (...c: (string|undefined|boolean)[]) => c.filter(Boolean).join(' ');
@@ -17,10 +18,24 @@ const addDays = (d: string, n: number) => {
   return dt.toISOString().slice(0, 10);
 };
 
+export interface StudioOrderPrefill {
+  customerName?: string;
+  orderNum?: string;
+  whatsapp?: string;
+  fileName?: string;
+  totalJerseys?: number;
+  linearMeters?: number;
+  rollWidthIn?: number;
+  sizeQuantities?: Record<string, { half: number; full: number }>;
+  artworkSummary?: string;
+}
+
 interface Props {
   store: ReturnType<typeof useOrderStore>;
   editOrder?: ManufacturerOrder | null;
+  duplicateOrder?: ManufacturerOrder | null;
   prefillCustomerId?: string;
+  studioPrefill?: StudioOrderPrefill | null;
   onClose: () => void;
   onSaved: () => void;
 }
@@ -33,38 +48,66 @@ const COLLAR_COLORS = ['Black', 'White', 'Navy Blue', 'Red', 'Self / Matching', 
 const HAND_COLORS = ['Printed', 'Black', 'White', 'Body Matching', 'Contrast'];
 const PIPING_OPTIONS = ['Black', 'White', 'None', 'Contrast Striped', 'Single Stripe'];
 
-export default function OrderForm({ store, editOrder, prefillCustomerId, onClose, onSaved }: Props) {
+export default function OrderForm({ store, editOrder, duplicateOrder, prefillCustomerId, studioPrefill, onClose, onSaved }: Props) {
+  const seedOrder = editOrder || duplicateOrder || null;
+  const matchedStudioCustomer = !prefillCustomerId && !seedOrder && studioPrefill?.customerName
+    ? store.state.customers.find((c) => {
+        const q = studioPrefill.customerName!.toLowerCase().trim();
+        return c.businessName.toLowerCase().trim() === q || c.name.toLowerCase().trim() === q;
+      })
+    : undefined;
+
   // Customer selection
-  const [customerId, setCustomerId] = useState(prefillCustomerId || editOrder?.customerId || '');
+  const [customerId, setCustomerId] = useState(prefillCustomerId || seedOrder?.customerId || matchedStudioCustomer?.id || '');
   const [custSearch, setCustSearch] = useState('');
   const [custDropOpen, setCustDropOpen] = useState(false);
-  const [showQuickCustomer, setShowQuickCustomer] = useState(false);
-  const [newCustName, setNewCustName] = useState('');
-  const [newCustBusiness, setNewCustBusiness] = useState('');
-  const [newCustPhone, setNewCustPhone] = useState('');
+  const [showQuickCustomer, setShowQuickCustomer] = useState(Boolean(!matchedStudioCustomer && studioPrefill?.customerName && !seedOrder));
+  const [newCustName, setNewCustName] = useState(studioPrefill?.customerName || '');
+  const [newCustBusiness, setNewCustBusiness] = useState(studioPrefill?.customerName || '');
+  const [newCustPhone, setNewCustPhone] = useState(studioPrefill?.whatsapp || '');
 
   // Header dates & rates
   const [orderDate, setOrderDate] = useState(editOrder?.orderDate || today());
   const [deliveryDate, setDeliveryDate] = useState(editOrder?.deliveryDate || addDays(today(), 14));
   const [dueDate, setDueDate] = useState(editOrder?.dueDate || addDays(today(), 28));
-  const [halfRate, setHalfRate] = useState<number>(editOrder?.halfRate ?? 320);
-  const [fullRate, setFullRate] = useState<number>(editOrder?.fullRate ?? 350);
+  const [halfRate, setHalfRate] = useState<number>(seedOrder?.halfRate ?? 320);
+  const [fullRate, setFullRate] = useState<number>(seedOrder?.fullRate ?? 350);
 
   // 1. ORDER DETAILS
-  const [fabric, setFabric] = useState(editOrder?.fabric || 'N. Net');
-  const [printDetails, setPrintDetails] = useState(editOrder?.printDetails || 'Full Sublimation');
-  const [collarType, setCollarType] = useState(editOrder?.collarType || 'Ready made');
-  const [collarColor, setCollarColor] = useState(editOrder?.collarColor || 'Black');
-  const [handColor, setHandColor] = useState(editOrder?.handColor || 'Printed');
-  const [handStripeOrPiping, setHandStripeOrPiping] = useState(editOrder?.handStripeOrPiping || 'Black');
+  const [fabric, setFabric] = useState(seedOrder?.fabric || 'N. Net');
+  const [printDetails, setPrintDetails] = useState(seedOrder?.printDetails || studioPrefill?.artworkSummary || 'Full Sublimation');
+  const [collarType, setCollarType] = useState(seedOrder?.collarType || 'Ready made');
+  const [collarColor, setCollarColor] = useState(seedOrder?.collarColor || 'Black');
+  const [handColor, setHandColor] = useState(seedOrder?.handColor || 'Printed');
+  const [handStripeOrPiping, setHandStripeOrPiping] = useState(seedOrder?.handStripeOrPiping || 'Black');
 
-  // Extra optional jersey fields
-  const [showExtraDetails, setShowExtraDetails] = useState(false);
-  const [teamName, setTeamName] = useState(editOrder?.teamName || '');
-  const [tournamentName, setTournamentName] = useState(editOrder?.tournamentName || '');
-  const [playerNames, setPlayerNames] = useState(editOrder?.playerNames || '');
-  const [playerNumbers, setPlayerNumbers] = useState(editOrder?.playerNumbers || '');
-  const [specialInstructions, setSpecialInstructions] = useState(editOrder?.specialInstructions || '');
+  // Extra optional jersey fields + shop-floor costing/press
+  const [showExtraDetails, setShowExtraDetails] = useState(
+    Boolean(studioPrefill?.orderNum || studioPrefill?.fileName || studioPrefill?.linearMeters || seedOrder?.directCost || seedOrder?.fabricCost || seedOrder?.stitchingCost || seedOrder?.karigarId)
+  );
+  const [teamName, setTeamName] = useState(seedOrder?.teamName || '');
+  const [tournamentName, setTournamentName] = useState(seedOrder?.tournamentName || '');
+  const [playerNames, setPlayerNames] = useState(seedOrder?.playerNames || '');
+  const [playerNumbers, setPlayerNumbers] = useState(seedOrder?.playerNumbers || '');
+  const [linearMeters, setLinearMeters] = useState<number>(seedOrder?.linearMeters ?? studioPrefill?.linearMeters ?? 0);
+  const [pressTempC, setPressTempC] = useState<number>(seedOrder?.pressTempC ?? 200);
+  const [dwellSec, setDwellSec] = useState<number>(seedOrder?.dwellSec ?? 45);
+  const [fabricCost, setFabricCost] = useState<number>(seedOrder?.fabricCost ?? 0);
+  const [stitchingCost, setStitchingCost] = useState<number>(seedOrder?.stitchingCost ?? 0);
+  const [directCost, setDirectCost] = useState<number>(seedOrder?.directCost ?? 0);
+  const [karigarId, setKarigarId] = useState<string>(seedOrder?.karigarId || '');
+  const [stitchRatePerPc, setStitchRatePerPc] = useState<number>(seedOrder?.stitchRatePerPc ?? 0);
+  const [batchDispatchedQty, setBatchDispatchedQty] = useState<number>(editOrder?.batchDispatchedQty ?? 0);
+  const [rejectQty, setRejectQty] = useState<number>(editOrder?.rejectQty ?? 0);
+  const [creditNoteAmount, setCreditNoteAmount] = useState<number>(editOrder?.creditNoteAmount ?? 0);
+  const [specialInstructions, setSpecialInstructions] = useState(
+    seedOrder?.specialInstructions ||
+      (studioPrefill
+        ? [studioPrefill.orderNum ? `Studio Job #${studioPrefill.orderNum}` : '', studioPrefill.fileName ? `File: ${studioPrefill.fileName}` : '']
+            .filter(Boolean)
+            .join(' · ')
+        : '')
+  );
 
   // 2. ORDER STATUS (4 Stages)
   const [stageStatus, setStageStatus] = useState<StageStatus>(
@@ -78,17 +121,18 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
 
   // 3. QUANTITY DETAILS (Sizing 20–50 in steps of 2)
   const [sizeQuantities, setSizeQuantities] = useState<Record<string, { half: number; full: number }>>(() => {
-    if (editOrder?.sizeQuantities) {
-      return editOrder.sizeQuantities;
+    if (seedOrder?.sizeQuantities) {
+      return seedOrder.sizeQuantities;
     }
     const initial: Record<string, { half: number; full: number }> = {};
     CHEST_SIZES.forEach(sz => {
-      initial[sz] = { half: 0, full: 0 };
+      const pre = studioPrefill?.sizeQuantities?.[sz];
+      initial[sz] = pre ? { half: Number(pre.half) || 0, full: Number(pre.full) || 0 } : { half: 0, full: 0 };
     });
     return initial;
   });
 
-  // 4. PAYMENT DETAILS
+  // 4. PAYMENT DETAILS (Reset advances when duplicating an order)
   const [advance1, setAdvance1] = useState<number>(editOrder?.advance1 ?? (editOrder?.advancePayments?.[0]?.amount || 0));
   const [advMode1, setAdvMode1] = useState<PaymentMode>(editOrder?.advancePayments?.[0]?.mode || 'cash');
   const [advance2, setAdvance2] = useState<number>(editOrder?.advance2 ?? (editOrder?.advancePayments?.[1]?.amount || 0));
@@ -126,15 +170,21 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
   const computedTotal = useMemo(() => {
     const halfAmt = totalHalfQty * (halfRate || 0);
     const fullAmt = totalFullQty * (fullRate || 0);
-    return Math.max(0, halfAmt + fullAmt + additionalCharges - discount);
-  }, [totalHalfQty, totalFullQty, halfRate, fullRate, additionalCharges, discount]);
+    return Math.max(0, halfAmt + fullAmt + additionalCharges - discount - creditNoteAmount);
+  }, [totalHalfQty, totalFullQty, halfRate, fullRate, additionalCharges, discount, creditNoteAmount]);
 
   const grandTotal = manualTotalOverride ? customGrandTotal : computedTotal;
   const totalAdvances = (advance1 || 0) + (advance2 || 0) + (advance3 || 0);
   const balanceAmount = Math.max(0, grandTotal - totalAdvances);
 
-  // Customer lookups
+  const stitchTotalCost = stitchingCost > 0 ? stitchingCost : totalQty * (stitchRatePerPc || 0);
+  const totalJobCost = (fabricCost || 0) + stitchTotalCost + (directCost || 0);
+  const estProfit = grandTotal - totalJobCost;
+  const estProfitPct = grandTotal > 0 ? Math.round((estProfit / grandTotal) * 100) : 0;
+
+  // Customer lookups & Credit/Overdue guardrail
   const selectedCustomer = store.state.customers.find(c => c.id === customerId);
+  const creditAlert = useMemo(() => getCustomerCreditAlert(store.state, customerId), [store.state, customerId]);
   const filteredCustomers = store.state.customers.filter(c =>
     !custSearch ||
     c.name.toLowerCase().includes(custSearch.toLowerCase()) ||
@@ -297,6 +347,17 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
       packaging: true,
       specialInstructions,
       referenceDesign: '',
+      linearMeters: linearMeters || undefined,
+      pressTempC: pressTempC || undefined,
+      dwellSec: dwellSec || undefined,
+      fabricCost: fabricCost || undefined,
+      stitchingCost: stitchTotalCost || undefined,
+      directCost: directCost || undefined,
+      karigarId: karigarId || undefined,
+      stitchRatePerPc: stitchRatePerPc || undefined,
+      batchDispatchedQty: batchDispatchedQty || undefined,
+      rejectQty: rejectQty || undefined,
+      creditNoteAmount: creditNoteAmount || undefined,
 
       // Pricing
       itemsTotal: (totalHalfQty * halfRate) + (totalFullQty * fullRate),
@@ -318,6 +379,23 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
       store.dispatch({ type: 'UPDATE_MFG_ORDER', payload: { ...editOrder, ...payload } });
     } else {
       store.dispatch({ type: 'ADD_MFG_ORDER', payload });
+      // Auto-record Karigar piece-rate log if Karigar & stitching rate were assigned
+      if (karigarId && stitchRatePerPc > 0 && totalQty > 0) {
+        const nextNum = `MFG-${new Date().getFullYear()}-${String((store.state.counters.mfg || 0) + 1).padStart(6, '0')}`;
+        store.dispatch({
+          type: 'ADD_KARIGAR_LOG',
+          payload: {
+            karigarId,
+            orderNumber: nextNum,
+            description: `${fabric} • ${teamName || selectedCustomer?.businessName || 'Jersey Job'}`,
+            qty: totalQty,
+            rate: stitchRatePerPc,
+            totalWage: Number((totalQty * stitchRatePerPc).toFixed(2)),
+            paid: false,
+            date: orderDate,
+          },
+        });
+      }
       // If advances were entered, record them as payments in store
       if (totalAdvances > 0) {
         setTimeout(() => {
@@ -511,6 +589,17 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
                   </div>
                 )}
                 {errors.customer && <p className="text-red-500 text-xs mt-1">{errors.customer}</p>}
+                {creditAlert.message && (
+                  <div className={cn(
+                    'mt-2 px-3 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5',
+                    creditAlert.overLimit
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                  )}>
+                    <AlertCircle size={13} className="shrink-0" />
+                    <span>{creditAlert.message}</span>
+                  </div>
+                )}
               </div>
 
               {/* Delivery Date (Span 3) */}
@@ -765,14 +854,14 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
                   </div>
                 </div>
 
-                {/* Optional Collapsible Extra Fields */}
+                {/* Optional Collapsible Extra & Shop-Floor Fields */}
                 <div className="pt-2 border-t border-[#E8E4DE]">
                   <button
                     type="button"
                     onClick={() => setShowExtraDetails(!showExtraDetails)}
                     className="flex items-center justify-between w-full text-xs font-bold text-[#71717A] hover:text-[#171717]"
                   >
-                    <span>Additional Details (Team, Tournament, Player Names)</span>
+                    <span>Shop-Floor Costing, Press Recipe, Karigar & Team Specs</span>
                     {showExtraDetails ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
                   </button>
 
@@ -805,6 +894,169 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
                         onChange={e => setSpecialInstructions(e.target.value)}
                         className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#E8E4DE]"
                       />
+
+                      {/* Sublimation Press Recipe, Costing & Karigar Assignment */}
+                      <div className="p-3 rounded-xl bg-[#FAF8F5] border border-[#E8E4DE] space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-black uppercase tracking-wider text-[#171717]">
+                            Press Recipe & Job Costing
+                          </span>
+                          {grandTotal > 0 && (
+                            <span className={cn(
+                              'text-[11px] font-black px-2 py-0.5 rounded-full',
+                              estProfit >= 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-red-100 text-red-700'
+                            )}>
+                              Est. Margin: {fmt(estProfit)} ({estProfitPct}%)
+                            </span>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Linear Meters</label>
+                            <input
+                              type="number"
+                              min="0"
+                              step="0.1"
+                              value={linearMeters || ''}
+                              onChange={e => setLinearMeters(parseFloat(e.target.value) || 0)}
+                              placeholder="m"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Press Temp (°C)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={pressTempC || ''}
+                              onChange={e => setPressTempC(parseInt(e.target.value) || 0)}
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Dwell (sec)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={dwellSec || ''}
+                              onChange={e => setDwellSec(parseInt(e.target.value) || 0)}
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Fabric Expense (₹)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={fabricCost || ''}
+                              onChange={e => setFabricCost(parseFloat(e.target.value) || 0)}
+                              placeholder="Fabric ₹"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-semibold"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                          <div className="col-span-2">
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Assign Karigar (Stitching/Press)</label>
+                            <select
+                              value={karigarId}
+                              onChange={e => {
+                                const id = e.target.value;
+                                setKarigarId(id);
+                                const k = (store.state.karigars || []).find(x => x.id === id);
+                                if (k && !stitchRatePerPc) {
+                                  const rate = totalFullQty > totalHalfQty ? k.rateFull : k.rateHalf;
+                                  setStitchRatePerPc(rate);
+                                  if (totalQty > 0) setStitchingCost(Number((totalQty * rate).toFixed(2)));
+                                }
+                              }}
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            >
+                              <option value="">— Optional Worker —</option>
+                              {(store.state.karigars || []).filter(k => k.active).map(k => (
+                                <option key={k.id} value={k.id}>{k.name} ({k.role})</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Stitch Rate (₹/pc)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={stitchRatePerPc || ''}
+                              onChange={e => {
+                                const rate = parseFloat(e.target.value) || 0;
+                                setStitchRatePerPc(rate);
+                                if (totalQty > 0) setStitchingCost(Number((totalQty * rate).toFixed(2)));
+                              }}
+                              placeholder="₹/pc"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Stitching Expense (₹)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={stitchingCost || ''}
+                              onChange={e => setStitchingCost(parseFloat(e.target.value) || 0)}
+                              placeholder="Total ₹"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white font-semibold"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          <div className="col-span-2">
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Paper / Ink / Direct Cost (₹)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={directCost || ''}
+                              onChange={e => setDirectCost(parseFloat(e.target.value) || 0)}
+                              placeholder="Paper / Ink / Pkg ₹"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                          <div className="col-span-2">
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Dispatched Pcs</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={batchDispatchedQty || ''}
+                              onChange={e => setBatchDispatchedQty(parseInt(e.target.value) || 0)}
+                              placeholder="0"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Reject / Reprint Pcs</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={rejectQty || ''}
+                              onChange={e => setRejectQty(parseInt(e.target.value) || 0)}
+                              placeholder="0"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-[#71717A] block mb-0.5">Credit Note / Damage Adj (₹)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={creditNoteAmount || ''}
+                              onChange={e => setCreditNoteAmount(parseFloat(e.target.value) || 0)}
+                              placeholder="0"
+                              className="w-full px-2 py-1 text-xs rounded-lg border border-[#E8E4DE] bg-white"
+                            />
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -854,12 +1106,27 @@ export default function OrderForm({ store, editOrder, prefillCustomerId, onClose
 
               {/* 3. PAYMENT DETAILS */}
               <div className="bg-white border border-[#E8E4DE] rounded-2xl p-5 space-y-4 shadow-sm">
-                <div className="flex items-center justify-between border-b border-[#E8E4DE] pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E8E4DE] pb-2">
                   <h3 className="text-xs font-black uppercase tracking-wider text-[#171717] flex items-center gap-2">
                     <span className="w-5 h-5 rounded-full bg-[#E4572E] text-white flex items-center justify-center text-[10px]">3</span>
                     PAYMENT DETAILS
                   </h3>
-                  <span className="text-[11px] text-[#71717A]">Advance Installments & Balance</span>
+                  <div className="flex items-center gap-1.5">
+                    {[
+                      { pct: 25, label: '25% Adv' },
+                      { pct: 50, label: '50% Adv' },
+                      { pct: 100, label: '100% Full' },
+                    ].map(chip => (
+                      <button
+                        key={chip.pct}
+                        type="button"
+                        onClick={() => setAdvance1(Math.round((grandTotal * chip.pct) / 100))}
+                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-[#FAF8F5] border border-[#E8E4DE] hover:border-[#E4572E] hover:text-[#E4572E] transition-colors"
+                      >
+                        {chip.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
                 {/* Advance 1 */}
