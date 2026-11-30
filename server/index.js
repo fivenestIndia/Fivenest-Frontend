@@ -10,6 +10,7 @@ import sizesRoutes from "./routes/sizes.js";
 import presetsRoutes from "./routes/presets.js";
 import adminRoutes from "./routes/admin.js";
 import trialRoutes from "./routes/trial.js";
+import accountRoutes from "./routes/account.js";
 import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 
@@ -99,6 +100,7 @@ const agentLimiter = rateLimit({
 
 app.use('/api/', apiLimiter);
 app.use('/api/payment/', authLimiter);
+app.use('/api/account/', authLimiter);
 app.use('/api/agent/', agentLimiter);
 
 // Health Check Endpoint
@@ -110,6 +112,7 @@ app.get("/health", (req, res) => {
 app.use("/api/payment", paymentRoutes);
 app.use("/api/admin", adminRoutes);
 app.use("/api/trial", trialRoutes);
+app.use("/api/account", accountRoutes);
 app.use("/api/license", licenseRoutes);
 app.use("/api/agent", agentRoutes);
 app.use("/api/orders", ordersRoutes);

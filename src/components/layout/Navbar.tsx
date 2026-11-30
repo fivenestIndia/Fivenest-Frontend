@@ -1,8 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Menu, X, ArrowRight, Calendar, Sparkles, MessageSquare } from 'lucide-react';
+import { Menu, X, ArrowRight, Calendar, Sparkles, MessageSquare, LogOut, Trash2 } from 'lucide-react';
 import { GOOGLE_CALENDAR_DEMO_URL } from '../../lib/demoCalendar';
+import { supabase } from '../../lib/supabaseClient';
+import { logoutUser } from '../../lib/accountService';
+import AccountMenu, { type AccountMenuUser } from '../auth/AccountMenu';
 
 const cn = (...classes: (string | undefined | boolean)[]) => classes.filter(Boolean).join(' ');
 
@@ -18,6 +21,62 @@ export default function Navbar() {
   const [scrolled, setScrolled] = useState(false);
   const [scrollProgress, setScrollProgress] = useState(0);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [authUser, setAuthUser] = useState<AccountMenuUser | null>(null);
+
+  useEffect(() => {
+    let mounted = true;
+    const syncAuthUser = async () => {
+      try {
+        const { data: { session } } = await supabase.auth.getSession();
+        if (!mounted) return;
+        if (session?.user) {
+          setAuthUser({
+            id: session.user.id,
+            email: session.user.email || '',
+            name:
+              session.user.user_metadata?.full_name ||
+              session.user.user_metadata?.name ||
+              session.user.email?.split('@')[0] ||
+              'User',
+          });
+        } else {
+          setAuthUser(null);
+        }
+      } catch {
+        if (mounted) setAuthUser(null);
+      }
+    };
+
+    syncAuthUser();
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (session?.user) {
+        setAuthUser({
+          id: session.user.id,
+          email: session.user.email || '',
+          name:
+            session.user.user_metadata?.full_name ||
+            session.user.user_metadata?.name ||
+            session.user.email?.split('@')[0] ||
+            'User',
+        });
+      } else {
+        setAuthUser(null);
+      }
+    });
+
+    const handleUserEvt = (e: any) => {
+      if (!e?.detail) setAuthUser(null);
+      else setAuthUser(e.detail);
+    };
+    window.addEventListener('fivenest_user_updated', handleUserEvt);
+
+    return () => {
+      mounted = false;
+      sub?.subscription?.unsubscribe();
+      window.removeEventListener('fivenest_user_updated', handleUserEvt);
+    };
+  }, []);
 
   useEffect(() => {
     const handleScroll = () => {
@@ -107,6 +166,14 @@ export default function Navbar() {
                 <Calendar size={13} />
                 <span>Book Live Demo</span>
               </a>
+              {authUser && (
+                <AccountMenu
+                  user={authUser}
+                  compact
+                  onLoggedOut={() => setAuthUser(null)}
+                  onAccountDeleted={() => setAuthUser(null)}
+                />
+              )}
             </div>
 
             {/* Mobile Actions & Toggle */}
@@ -199,6 +266,35 @@ export default function Navbar() {
                   <span>Production Studio</span>
                   <Sparkles size={14} className="text-[#E4572E]" />
                 </Link>
+
+                {authUser && (
+                  <div className="mt-4 pt-4 border-t border-[#E8E4DE] space-y-2">
+                    <div className="px-3 py-2 rounded-xl bg-white border border-[#E2DED7]">
+                      <p className="text-xs font-black text-[#171717] truncate">{authUser.name || 'Signed In'}</p>
+                      <p className="text-[11px] text-[#71717A] truncate">{authUser.email}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await logoutUser('local');
+                        setAuthUser(null);
+                        setMobileOpen(false);
+                      }}
+                      className="w-full px-4 py-2.5 rounded-xl bg-white border border-[#E2DED7] text-xs font-bold text-[#171717] flex items-center gap-2 cursor-pointer"
+                    >
+                      <LogOut size={14} />
+                      <span>Log Out</span>
+                    </button>
+                    <Link
+                      to="/data-request"
+                      onClick={() => setMobileOpen(false)}
+                      className="w-full px-4 py-2.5 rounded-xl bg-red-50 border border-red-200 text-xs font-bold text-red-600 flex items-center gap-2"
+                    >
+                      <Trash2 size={14} />
+                      <span>Delete Account</span>
+                    </Link>
+                  </div>
+                )}
               </nav>
 
               {/* Action Buttons */}

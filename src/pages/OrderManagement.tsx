@@ -37,6 +37,7 @@ import {
 } from '../lib/companyProfile';
 import { canAccessOrderPortal, getSavedSubscription, isSubscriptionActive, type UserSubscriptionState } from '../lib/subscriptionPlans';
 import { SubscriptionModal } from '../components/studio/SubscriptionModal';
+import AccountMenu from '../components/auth/AccountMenu';
 
 const cn = (...c: (string|undefined|boolean)[]) => c.filter(Boolean).join(' ');
 
@@ -751,6 +752,23 @@ export default function OrderManagement() {
                 Back to Web Studio
               </button>
             </Link>
+
+            {currentUser && (
+              <div className="pt-2 flex justify-center">
+                <AccountMenu
+                  user={currentUser}
+                  compact
+                  onLoggedOut={() => {
+                    setCurrentUser(null);
+                    setSubscription(null);
+                  }}
+                  onAccountDeleted={() => {
+                    setCurrentUser(null);
+                    setSubscription(null);
+                  }}
+                />
+              </div>
+            )}
           </div>
 
           <SubscriptionModal
@@ -840,6 +858,19 @@ export default function OrderManagement() {
                 onCustomer={() => { setSubView('customers'); }}
               />
             )}
+            <AccountMenu
+              user={currentUser}
+              compact
+              onOpenPlans={() => setShowSubscriptionModal(true)}
+              onLoggedOut={() => {
+                setCurrentUser(null);
+                setSubscription(null);
+              }}
+              onAccountDeleted={() => {
+                setCurrentUser(null);
+                setSubscription(null);
+              }}
+            />
           </div>
         </div>
       </header>

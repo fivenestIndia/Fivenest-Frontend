@@ -16,6 +16,7 @@ import { HelpCenter } from '../components/studio/helpCenter';
 import { BillingSystem } from '../components/studio/billingSystem';
 import { LoginModal } from '../components/studio/loginModal';
 import { SubscriptionModal } from '../components/studio/SubscriptionModal';
+import AccountMenu from '../components/auth/AccountMenu';
 import { canAccessOrderPortal, getSavedSubscription, isSubscriptionActive, type UserSubscriptionState } from '../lib/subscriptionPlans';
 import TrialOfferModal from '../components/studio/TrialOfferModal';
 import { getSavedTrialClaim, getTrialStatus, type TrialClaimRecord } from '../lib/trialManager';
@@ -810,15 +811,20 @@ export default function WebStudio() {
                   </button>
                 )}
 
-                <div 
-                  className="user-wallet-pill"
-                  onClick={() => setSubscriptionModalOpen(true)}
-                  style={{ display: 'flex', alignItems: 'center', gap: '8px', background: '#FFFFFF', border: '1px solid #D0CCC5', padding: '5px 12px', borderRadius: '7px', cursor: 'pointer', fontSize: '12px', fontWeight: '600' }}
-                  title="Click to recharge wallet or choose subscription plan"
-                >
-                  <span style={{ color: '#171717' }}>{currentUser.name.split(' ')[0]}</span>
-                  <span style={{ color: '#2F7D5C', fontWeight: '800' }}>₹{currentUser.balance.toFixed(2)}</span>
-                </div>
+                <AccountMenu
+                  user={currentUser}
+                  showBalance
+                  compact
+                  onOpenPlans={() => setSubscriptionModalOpen(true)}
+                  onLoggedOut={() => {
+                    setCurrentUser(null);
+                    setSubscription(null);
+                  }}
+                  onAccountDeleted={() => {
+                    setCurrentUser(null);
+                    setSubscription(null);
+                  }}
+                />
               </div>
             ) : (
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>

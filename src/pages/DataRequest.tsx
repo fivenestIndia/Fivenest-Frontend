@@ -1,19 +1,33 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Download, Trash2, Mail, ShieldCheck, CheckCircle2, AlertTriangle, ArrowLeft, RefreshCw, UserCheck, BellOff, Bell } from 'lucide-react';
+import { Download, Trash2, ShieldCheck, CheckCircle2, AlertTriangle, ArrowLeft, RefreshCw, UserCheck, BellOff, Bell } from 'lucide-react';
 import Navbar from '../components/layout/Navbar';
 import Footer from '../components/layout/Footer';
 import { toast } from 'sonner';
+import { supabase } from '../lib/supabaseClient';
+import { deleteMyAccount } from '../lib/accountService';
 
 export default function DataRequest() {
+  const [signedInEmail, setSignedInEmail] = useState<string>('');
   const [email, setEmail] = useState('');
   const [fullName, setFullName] = useState('');
   const [mobile, setMobile] = useState('');
   const [requestType, setRequestType] = useState<'export' | 'delete' | 'marketing_optout'>('export');
   const [reason, setReason] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleteKeyword, setDeleteKeyword] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [submittedMessage, setSubmittedMessage] = useState<string | null>(null);
+
+  useEffect(() => {
+    supabase.auth.getSession().then(({ data: { session } }) => {
+      if (session?.user?.email) {
+        setSignedInEmail(session.user.email);
+        setEmail((prev) => prev || session.user.email || '');
+        setFullName((prev) => prev || session.user.user_metadata?.full_name || session.user.user_metadata?.name || '');
+      }
+    }).catch(() => {});
+  }, []);
 
   // Marketing email consent preference toggle
   const [marketingEmailConsent, setMarketingEmailConsent] = useState(() => {
@@ -34,7 +48,6 @@ export default function DataRequest() {
   };
 
   const handleExportDataLocal = () => {
-    // Collect all client stored data
     try {
       const exportObject: Record<string, any> = {
         exportedAt: new Date().toISOString(),
@@ -44,7 +57,7 @@ export default function DataRequest() {
 
       for (let i = 0; i < localStorage.length; i++) {
         const key = localStorage.key(i);
-        if (key && key.startsWith('fivenest_') || key?.startsWith('teedex_')) {
+        if (key && (key.startsWith('fivenest_') || key.startsWith('fn_orders_') || key.startsWith('teedex_'))) {
           try {
             exportObject[key] = JSON.parse(localStorage.getItem(key) || '');
           } catch {
@@ -68,35 +81,58 @@ export default function DataRequest() {
     }
   };
 
-  const handleSubmitRequest = (e: React.FormEvent) => {
+  const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email.trim()) {
       toast.error("Please enter your registered email address.");
       return;
     }
 
-    if (requestType === 'delete' && !confirmDelete) {
-      toast.error("Please check the confirmation box to authorize account deletion.");
+    if (requestType === 'delete') {
+      if (!confirmDelete) {
+        toast.error("Please check the confirmation box to authorize account deletion.");
+        return;
+      }
+      if (!signedInEmail) {
+        toast.error("Please sign in first in Production Studio so we can verify ownership before deleting your account.");
+        return;
+      }
+      if (deleteKeyword.trim().toUpperCase() !== 'DELETE') {
+        toast.error('Please type DELETE to confirm permanent account deletion.');
+        return;
+      }
+
+      setSubmitting(true);
+      const res = await deleteMyAccount(email.trim());
+      setSubmitting(false);
+
+      if (!res.success) {
+        toast.error(res.error || 'Account deletion failed.');
+        return;
+      }
+
+      setSignedInEmail('');
+      setDeleteKeyword('');
+      setConfirmDelete(false);
+      setSubmittedMessage(`Your FiveNest account (${email}) and all associated records have been permanently deleted and signed out.`);
+      toast.success('Account permanently deleted.');
       return;
     }
 
     setSubmitting(true);
-
-    setTimeout(() => {
-      setSubmitting(false);
-      if (requestType === 'delete') {
-        setSubmittedMessage(`Your account deletion request for ${email} has been formally logged. Under our DPDP Right to Erasure process, your account credentials, saved patterns, and rosters will be permanently purged within 7 business days, with email confirmation sent to ${email}.`);
-        toast.success("Account deletion request received.");
-      } else if (requestType === 'export') {
+    try {
+      if (requestType === 'export') {
         handleExportDataLocal();
-        setSubmittedMessage(`Your complete data package for ${email} has been compiled and downloaded. A cloud backup copy has also been queued for dispatch to ${email}.`);
+        setSubmittedMessage(`Your complete data export package for ${email} has been generated and downloaded.`);
         toast.success("Data portability package generated.");
       } else {
         handleMarketingToggle(false);
-        setSubmittedMessage(`You have been successfully unsubscribed from all marketing communications for ${email}. You will only receive essential transactional export receipts.`);
+        setSubmittedMessage(`You have been successfully unsubscribed from marketing communications for ${email}.`);
         toast.success("Unsubscribed successfully.");
       }
-    }, 1000);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -280,15 +316,40 @@ export default function DataRequest() {
 
               {/* Warning for Account Deletion */}
               {requestType === 'delete' && (
-                <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-2">
+                <div className="p-4 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 space-y-3">
                   <div className="flex items-center gap-2 font-bold text-red-700">
                     <AlertTriangle size={16} />
-                    Permanent & Irreversible Action
+                    Permanent &amp; Irreversible Action
                   </div>
                   <p>
-                    Deleting your account will permanently purge your saved designs, team logos, and order archives. Any remaining promotional or paid credits will be forfeited upon account closure.
+                    Deleting your account will immediately and permanently purge your authentication credentials, wallet balance, saved presets/sizes, orders, customers, and company profile from FiveNest servers.
                   </p>
-                  <label className="flex items-center gap-2 pt-2 cursor-pointer font-bold text-[#171717]">
+                  {signedInEmail ? (
+                    <div>
+                      <p className="text-[11px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-2.5 py-1.5 mb-2">
+                        Verified Session: <strong>{signedInEmail}</strong> — Instant permanent deletion enabled.
+                      </p>
+                      <label className="block text-[11px] font-bold text-[#171717] mb-1">
+                        Type <span className="font-mono text-red-700">DELETE</span> to confirm
+                      </label>
+                      <input
+                        type="text"
+                        value={deleteKeyword}
+                        onChange={(e) => setDeleteKeyword(e.target.value)}
+                        placeholder="DELETE"
+                        className="w-full px-3 py-2 rounded-lg border border-red-300 bg-white font-mono text-xs font-bold text-[#171717]"
+                      />
+                    </div>
+                  ) : (
+                    <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900">
+                      You are not signed in right now. Sign in inside{' '}
+                      <Link to="/production" className="underline font-bold">
+                        Production Studio
+                      </Link>{' '}
+                      first to verify your account for instant automated deletion.
+                    </div>
+                  )}
+                  <label className="flex items-center gap-2 pt-1 cursor-pointer font-bold text-[#171717]">
                     <input
                       type="checkbox"
                       checked={confirmDelete}

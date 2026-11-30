@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { 
   X, Check, Sparkles, Shield, Zap, Package, 
   Clock, ArrowRight, Loader2, Award, ChevronRight,
-  TrendingUp, Building2, Layers
+  TrendingUp, Building2, Layers, LogOut, Trash2
 } from 'lucide-react';
 import { 
   SUBSCRIPTION_PLANS, 
@@ -13,6 +13,7 @@ import {
   ORDER_PORTAL_MIN_PLAN_AMOUNT 
 } from '../../lib/subscriptionPlans';
 import { initiateRazorpayRecharge } from '../../lib/razorpayService';
+import { logoutUser } from '../../lib/accountService';
 
 interface SubscriptionModalProps {
   isOpen: boolean;
@@ -292,7 +293,7 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
             )}
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
             {hasActiveSub && activeSub ? (
               <div style={{
                 background: 'rgba(245, 158, 11, 0.15)',
@@ -320,6 +321,54 @@ export const SubscriptionModal: React.FC<SubscriptionModalProps> = ({
               }}>
                 Default Rate: <strong>₹3.50/pc tag</strong> (or ₹5.50 standard)
               </div>
+            )}
+
+            {currentUser && (
+              <>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await logoutUser('local');
+                    onUserUpdate(null);
+                    onClose();
+                  }}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '4px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(255, 255, 255, 0.08)',
+                    border: '1px solid rgba(255, 255, 255, 0.14)',
+                    color: '#E2E8F0',
+                    fontSize: '11px',
+                    fontWeight: '700',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <LogOut size={12} />
+                  <span>Log Out</span>
+                </button>
+                <a
+                  href="/data-request"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: '4px',
+                    padding: '4px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(239, 68, 68, 0.14)',
+                    border: '1px solid rgba(239, 68, 68, 0.3)',
+                    color: '#FCA5A5',
+                    fontSize: '11px',
+                    fontWeight: '700',
+                    textDecoration: 'none'
+                  }}
+                >
+                  <Trash2 size={12} />
+                  <span>Delete Account</span>
+                </a>
+              </>
             )}
           </div>
         </div>
