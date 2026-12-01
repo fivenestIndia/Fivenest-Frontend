@@ -593,6 +593,8 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [altKeyPressed, setAltKeyPressed] = useState<boolean>(false);
   const [activeTextLayer, setActiveTextLayer] = useState<'name' | 'number' | null>(null);
+  const [editArtworkMode, setEditArtworkMode] = useState<boolean>(false);
+  const [artworkNudgeStep, setArtworkNudgeStep] = useState<number>(0.1);
   const [liveTextMetrics, setLiveTextMetrics] = useState<{
     w: number;
     h: number;
@@ -1266,6 +1268,9 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
   const dragStartTextPosRef = useRef<{ x: number; y: number }>({ x: 50, y: 50 });
   const hasMovedTextRef = useRef<boolean>(false);
   const dragStartConfigRef = useRef<ArtDesignConfig | null>(null); // snapshot config at drag start for clean undo
+  const isDraggingBgRef = useRef<boolean>(false);
+  const dragStartBgPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const hasMovedBgRef = useRef<boolean>(false);
   const touchStartRef = useRef<{
     x: number;
     y: number;
@@ -2064,7 +2069,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     });
   };
 
-  const updateBackgroundConfig = (fields: Partial<{ bgWidth: number; bgHeight: number; bgX: number; bgY: number; bgLockAspectRatio: boolean }>) => {
+  const updateBackgroundConfig = (fields: Partial<{ bgWidth: number; bgHeight: number; bgX: number; bgY: number; bgLockAspectRatio: boolean; bgRotation: number; bgFlipX: boolean; bgFlipY: boolean; bgOpacity: number }>) => {
     const targetTab = activeTab === 'threeD' ? 'front' : activeTab === 'dual' ? dualActivePanel : activeTab;
     const defaultW = targetTab === 'a4Print' ? 10 : targetTab === 'collar' ? 18 : targetTab.startsWith('sleeve') ? 19 : physicalWidth;
     const defaultH = targetTab === 'a4Print' ? 11 : targetTab === 'collar' ? 4.5 : targetTab.startsWith('sleeve') ? (previewSleeveType === 'full' ? 25 : 11) : physicalHeight;
@@ -2090,6 +2095,135 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     }
 
     updateActivePanel(updated);
+  };
+
+  const getActivePanelPhysicalBounds = () => {
+    const targetTab = activeTab === 'threeD' ? 'front' : activeTab === 'dual' ? dualActivePanel : activeTab;
+    const panelDimW = targetTab === 'a4Print' ? 10 : targetTab === 'collar' ? 18 : targetTab.startsWith('sleeve') ? 19 : physicalWidth;
+    const panelDimH = targetTab === 'a4Print' ? 11 : targetTab === 'collar' ? 4.5 : targetTab.startsWith('sleeve') ? (previewSleeveType === 'full' ? 25 : 11) : physicalHeight;
+    return { panelDimW, panelDimH };
+  };
+
+  const snapPanelArtwork = (
+    mode:
+      | 'contain'
+      | 'cover'
+      | 'stretch'
+      | 'dpi100'
+      | 'topLeft'
+      | 'topCenter'
+      | 'topRight'
+      | 'midLeft'
+      | 'center'
+      | 'midRight'
+      | 'botLeft'
+      | 'botCenter'
+      | 'botRight'
+  ) => {
+    const { panelDimW, panelDimH } = getActivePanelPhysicalBounds();
+    const bgUrl = activePanel.generatedImage;
+    const imgObj = bgUrl ? logoImagesRef.current[bgUrl] : undefined;
+    const natW = imgObj?.naturalWidth || 0;
+    const natH = imgObj?.naturalHeight || 0;
+
+    let bgW = activePanel.bgWidth ?? panelDimW;
+    let bgH = activePanel.bgHeight ?? panelDimH;
+    let bgX = activePanel.bgX ?? 0;
+    let bgY = activePanel.bgY ?? 0;
+
+    if (mode === 'contain' || mode === 'cover') {
+      const ratio = natW > 0 && natH > 0 ? natW / natH : bgH > 0 ? bgW / bgH : panelDimW / panelDimH;
+      const panelRatio = panelDimW / panelDimH;
+      if (mode === 'contain') {
+        if (ratio > panelRatio) {
+          bgW = panelDimW;
+          bgH = panelDimW / ratio;
+        } else {
+          bgH = panelDimH;
+          bgW = panelDimH * ratio;
+        }
+      } else {
+        if (ratio > panelRatio) {
+          bgH = panelDimH;
+          bgW = panelDimH * ratio;
+        } else {
+          bgW = panelDimW;
+          bgH = panelDimW / ratio;
+        }
+      }
+      bgX = (panelDimW - bgW) / 2;
+      bgY = (panelDimH - bgH) / 2;
+    } else if (mode === 'stretch') {
+      bgW = panelDimW;
+      bgH = panelDimH;
+      bgX = 0;
+      bgY = 0;
+    } else if (mode === 'dpi100') {
+      if (natW > 0 && natH > 0) {
+        bgW = natW / 300;
+        bgH = natH / 300;
+      } else {
+        bgW = panelDimW;
+        bgH = panelDimH;
+      }
+      bgX = (panelDimW - bgW) / 2;
+      bgY = (panelDimH - bgH) / 2;
+    } else {
+      if (mode === 'topLeft' || mode === 'midLeft' || mode === 'botLeft') bgX = 0;
+      else if (mode === 'topCenter' || mode === 'center' || mode === 'botCenter') bgX = (panelDimW - bgW) / 2;
+      else bgX = panelDimW - bgW;
+
+      if (mode === 'topLeft' || mode === 'topCenter' || mode === 'topRight') bgY = 0;
+      else if (mode === 'midLeft' || mode === 'center' || mode === 'midRight') bgY = (panelDimH - bgH) / 2;
+      else bgY = panelDimH - bgH;
+    }
+
+    updateActivePanel({
+      bgWidth: parseFloat(bgW.toFixed(2)),
+      bgHeight: parseFloat(bgH.toFixed(2)),
+      bgX: parseFloat(bgX.toFixed(2)),
+      bgY: parseFloat(bgY.toFixed(2)),
+    });
+  };
+
+  const scalePanelArtwork = (pct: number) => {
+    const { panelDimW, panelDimH } = getActivePanelPhysicalBounds();
+    const curW = activePanel.bgWidth ?? panelDimW;
+    const curH = activePanel.bgHeight ?? panelDimH;
+    const curX = activePanel.bgX ?? 0;
+    const curY = activePanel.bgY ?? 0;
+    const centerX = curX + curW / 2;
+    const centerY = curY + curH / 2;
+
+    const bgUrl = activePanel.generatedImage;
+    const imgObj = bgUrl ? logoImagesRef.current[bgUrl] : undefined;
+    const ratio =
+      imgObj && imgObj.naturalWidth > 0 && imgObj.naturalHeight > 0
+        ? imgObj.naturalHeight / imgObj.naturalWidth
+        : curW > 0
+          ? curH / curW
+          : panelDimH / panelDimW;
+
+    const newW = Math.max(0.5, (panelDimW * pct) / 100);
+    const newH = Math.max(0.5, newW * ratio);
+    const newX = centerX - newW / 2;
+    const newY = centerY - newH / 2;
+
+    updateActivePanel({
+      bgWidth: parseFloat(newW.toFixed(2)),
+      bgHeight: parseFloat(newH.toFixed(2)),
+      bgX: parseFloat(newX.toFixed(2)),
+      bgY: parseFloat(newY.toFixed(2)),
+    });
+  };
+
+  const nudgePanelArtwork = (dx: number, dy: number) => {
+    const curX = activePanel.bgX ?? 0;
+    const curY = activePanel.bgY ?? 0;
+    updateActivePanel({
+      bgX: parseFloat((curX + dx).toFixed(2)),
+      bgY: parseFloat((curY + dy).toFixed(2)),
+    });
   };
 
   const handleSleeveTypeChange = (newType: 'half' | 'full') => {
@@ -3488,7 +3622,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
         if (bgUrl) {
           const cachedImg = logoImagesRef.current[bgUrl];
           if (cachedImg && cachedImg.complete) {
-            ctx.fillStyle = '#ffffff';
+            ctx.fillStyle = panel.generatedColor1 || '#ffffff';
             ctx.fillRect(0, 0, width, height);
 
             const bgW = is3DPreview ? width : ((panel.bgWidth !== undefined ? panel.bgWidth : physicalW) * scale);
@@ -3496,7 +3630,41 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
             const bgX = is3DPreview ? 0 : ((panel.bgX !== undefined ? panel.bgX : 0) * scale);
             const bgY = is3DPreview ? 0 : ((panel.bgY !== undefined ? panel.bgY : 0) * scale);
 
-            ctx.drawImage(cachedImg, bgX, bgY, bgW, bgH);
+            ctx.save();
+            ctx.globalAlpha = panel.bgOpacity !== undefined ? panel.bgOpacity : 1;
+            ctx.translate(bgX + bgW / 2, bgY + bgH / 2);
+            if (!is3DPreview && panel.bgRotation) {
+              ctx.rotate((panel.bgRotation * Math.PI) / 180);
+            } else if (is3DPreview && panel.bgRotation) {
+              ctx.rotate((panel.bgRotation * Math.PI) / 180);
+            }
+            ctx.scale(panel.bgFlipX ? -1 : 1, panel.bgFlipY ? -1 : 1);
+            ctx.drawImage(cachedImg, -bgW / 2, -bgH / 2, bgW, bgH);
+            ctx.restore();
+
+            if (!is3DPreview && editArtworkMode && panelKey === (activeTab === 'dual' ? dualActivePanel : activeTab)) {
+              ctx.save();
+              ctx.strokeStyle = '#E4572E';
+              ctx.lineWidth = 1.75;
+              ctx.setLineDash([6, 4]);
+              ctx.strokeRect(bgX, bgY, bgW, bgH);
+              ctx.setLineDash([]);
+              const corners = [
+                [bgX, bgY],
+                [bgX + bgW, bgY],
+                [bgX, bgY + bgH],
+                [bgX + bgW, bgY + bgH]
+              ];
+              corners.forEach(([cx, cy]) => {
+                ctx.fillStyle = '#FFFFFF';
+                ctx.strokeStyle = '#E4572E';
+                ctx.lineWidth = 1.5;
+                ctx.fillRect(cx - 4, cy - 4, 8, 8);
+                ctx.strokeRect(cx - 4, cy - 4, 8, 8);
+              });
+              ctx.restore();
+            }
+
             drawLogos(ctx);
             drawTexts(ctx);
             drawTechnicalMarks(ctx);
@@ -4145,7 +4313,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     ctx.scale(zoom, zoom);
 
     renderPanelToCanvas(activeTab, ctx, width, height, scale, false);
-  }, [activeTab, dualActivePanel, activePanel, previewName, previewNumber, designConfig, customFonts, metadata, previewSleeveType, prefTrigger, zoom, showGuidelines, lockGuidelines, rulersEnabled, rulerUnit, cursorPos, draggingGuide]);
+  }, [activeTab, dualActivePanel, activePanel, previewName, previewNumber, designConfig, customFonts, metadata, previewSleeveType, prefTrigger, zoom, showGuidelines, lockGuidelines, rulersEnabled, rulerUnit, cursorPos, draggingGuide, editArtworkMode]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -4224,10 +4392,26 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
           };
           img.src = url;
         } else {
-          updateActivePanel({
-            backgroundType: 'upload',
-            uploadedFileUrl: url
-          });
+          const defW = targetUpload === 'front' ? (designConfig.front?.customWidth || 22) : targetUpload === 'back' ? (designConfig.back?.customWidth || 22) : physicalWidth;
+          const defH = targetUpload === 'front' ? (designConfig.front?.customHeight || 30) : targetUpload === 'back' ? (designConfig.back?.customHeight || 30) : physicalHeight;
+          const img = new Image();
+          img.onload = () => {
+            logoImagesRef.current[url] = img;
+            updateActivePanel({
+              backgroundType: 'upload',
+              uploadedFileUrl: url,
+              bgWidth: defW,
+              bgHeight: defH,
+              bgX: 0,
+              bgY: 0,
+              bgLockAspectRatio: true,
+              bgRotation: 0,
+              bgFlipX: false,
+              bgFlipY: false,
+              bgOpacity: 1
+            });
+          };
+          img.src = url;
         }
       };
       reader.readAsDataURL(file);
@@ -5009,6 +5193,24 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
       }
     }
 
+    // If clicked outside text and Move Artwork mode (or Alt key) is active on an uploaded panel, drag uploaded artwork
+    const panelBgUrl = targetPanelKey.startsWith('sleeve')
+      ? (previewSleeveType === 'full' ? (panelConfig.uploadedFileFullUrl || panelConfig.uploadedFileUrl) : (panelConfig.uploadedFileHalfUrl || panelConfig.uploadedFileUrl))
+      : panelConfig.uploadedFileUrl;
+    if ((editArtworkMode || e.altKey) && panelConfig.backgroundType === 'upload' && panelBgUrl) {
+      setActiveTextLayer(null);
+      isDraggingBgRef.current = true;
+      hasMovedBgRef.current = false;
+      dragStartMousePosRef.current = { x: canvasX, y: canvasY };
+      dragStartBgPosRef.current = {
+        x: panelConfig.bgX ?? 0,
+        y: panelConfig.bgY ?? 0
+      };
+      dragStartConfigRef.current = JSON.parse(JSON.stringify(designConfig));
+      setPrefTrigger(prev => prev + 1);
+      return;
+    }
+
     // If clicked on canvas outside text, deselect text layer
     setActiveTextLayer(null);
     setPrefTrigger(prev => prev + 1);
@@ -5091,7 +5293,26 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
       return;
     }
 
-    // 2. Push ONE undo snapshot for text dragging, ONLY if position actually changed
+    // 2. Push ONE undo snapshot for text or artwork dragging, ONLY if position actually changed
+    if (isDraggingBgRef.current) {
+      isDraggingBgRef.current = false;
+      if (hasMovedBgRef.current && dragStartConfigRef.current) {
+        const snapshot = dragStartConfigRef.current;
+        dragStartConfigRef.current = null;
+        if (JSON.stringify(snapshot) !== JSON.stringify(designConfigRef.current)) {
+          const nextStack = [...undoStackRef.current.slice(-29), snapshot];
+          undoStackRef.current = nextStack;
+          setUndoStack(nextStack);
+          redoStackRef.current = [];
+          setRedoStack([]);
+        }
+      } else {
+        dragStartConfigRef.current = null;
+      }
+      hasMovedBgRef.current = false;
+      setCanvasCursor(editArtworkMode ? 'grab' : 'default');
+    }
+
     if (isDraggingTextRef.current) {
       isDraggingTextRef.current = false;
       if (hasMovedTextRef.current && dragStartConfigRef.current) {
@@ -5263,7 +5484,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     }
 
     // 2. Dynamic hover cursor when not dragging
-    if (!isDraggingTextRef.current) {
+    if (!isDraggingTextRef.current && !isDraggingBgRef.current) {
       if (currentRulerOffset > 0) {
         if (!lockGuidelines && rawY <= currentRulerOffset && rawX > currentRulerOffset) {
           setCanvasCursor('row-resize');
@@ -5278,14 +5499,41 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
           } else if (nearV) {
             setCanvasCursor('col-resize');
           } else {
-            setCanvasCursor(activeTextLayer ? 'move' : 'default');
+            setCanvasCursor(editArtworkMode ? 'grab' : activeTextLayer ? 'move' : 'default');
           }
         } else {
-          setCanvasCursor(activeTextLayer ? 'move' : 'default');
+          setCanvasCursor(editArtworkMode ? 'grab' : activeTextLayer ? 'move' : 'default');
         }
       } else {
-        setCanvasCursor(activeTextLayer ? 'move' : 'default');
+        setCanvasCursor(editArtworkMode ? 'grab' : activeTextLayer ? 'move' : 'default');
       }
+    }
+
+    // 2b. Direct Uploaded Artwork dragging (inches)
+    if (isDraggingBgRef.current) {
+      const deltaCanvasX = canvasX - dragStartMousePosRef.current.x;
+      const deltaCanvasY = canvasY - dragStartMousePosRef.current.y;
+      if (!hasMovedBgRef.current) {
+        if (Math.hypot(deltaCanvasX, deltaCanvasY) < 3) {
+          return;
+        }
+        hasMovedBgRef.current = true;
+      }
+      setCanvasCursor('grabbing');
+      const deltaInX = deltaCanvasX / (scale || 1);
+      const deltaInY = deltaCanvasY / (scale || 1);
+      const newBgX = Math.round((dragStartBgPosRef.current.x + deltaInX) * 20) / 20;
+      const newBgY = Math.round((dragStartBgPosRef.current.y + deltaInY) * 20) / 20;
+
+      onDesignConfigChange({
+        ...designConfig,
+        [targetPanelKey]: {
+          ...panelConfig,
+          bgX: Number(newBgX.toFixed(2)),
+          bgY: Number(newBgY.toFixed(2)),
+        }
+      });
+      return;
     }
 
     // 3. Text dragging
@@ -7757,175 +8005,381 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                 </button>
               </div>
 
-              {/* A4 Size Back Artwork Upload & Position Editor */}
-              {(activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') && (
-                <div style={{
-                  marginBottom: '14px',
-                  padding: '12px',
-                  borderRadius: '10px',
-                  background: '#FFF8F5',
-                  border: '1.5px solid #FDBA74',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '10px'
-                }}>
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
-                    <div>
-                      <span style={{ fontSize: '11.5px', fontWeight: '800', color: '#9A3412', display: 'block' }}>
-                        A4 Size Back Artwork (10&quot; × 11&quot;)
-                      </span>
-                      <span style={{ fontSize: '10px', color: '#6B7280' }}>
-                        Upload PNG/JPG artwork &amp; adjust exact print placement
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setArtboardFillModal({ isOpen: true, panelKey: 'a4Print' })}
-                      style={{
-                        padding: '4px 8px',
-                        fontSize: '10px',
-                        fontWeight: '700',
-                        borderRadius: '6px',
-                        border: '1px solid #E2DED7',
-                        background: '#FFFFFF',
-                        color: '#374151',
-                        cursor: 'pointer'
-                      }}
-                    >
-                      Fill / Color
-                    </button>
-                  </div>
+              {/* Unified Uploaded Artwork & Positioning Controls (Works on Front, Back, A4 Size, Sleeves & Collar) */}
+              {(() => {
+                const currentKey = activeTab === 'threeD' ? 'front' : activeTab === 'dual' ? dualActivePanel : activeTab;
+                const activeBgUrl = currentKey.startsWith('sleeve')
+                  ? (previewSleeveType === 'full' ? (activePanel.uploadedFileFullUrl || activePanel.uploadedFileUrl) : (activePanel.uploadedFileHalfUrl || activePanel.uploadedFileUrl))
+                  : activePanel.uploadedFileUrl;
+                const hasUploadedArtwork = activePanel.backgroundType === 'upload' && Boolean(activeBgUrl);
+                const panelDimW = currentKey === 'a4Print' ? 10 : currentKey === 'collar' ? 18 : currentKey.startsWith('sleeve') ? 19 : (activePanel.customWidth || 22);
+                const panelDimH = currentKey === 'a4Print' ? 11 : currentKey === 'collar' ? 4.5 : currentKey.startsWith('sleeve') ? (previewSleeveType === 'full' ? 25 : 11) : (activePanel.customHeight || 30);
+                const panelLabel =
+                  currentKey === 'front' ? 'Front Panel' :
+                  currentKey === 'back' ? 'Back Panel' :
+                  currentKey === 'a4Print' ? 'A4 Size Back' :
+                  currentKey === 'sleeveLeft' ? 'Left Sleeve' :
+                  currentKey === 'sleeveRight' ? 'Right Sleeve' : 'Collar';
+                const curBgW = activePanel.bgWidth ?? panelDimW;
+                const curBgH = activePanel.bgHeight ?? panelDimH;
+                const curBgX = activePanel.bgX ?? 0;
+                const curBgY = activePanel.bgY ?? 0;
+                const curScalePct = panelDimW > 0 ? Math.round((curBgW / panelDimW) * 100) : 100;
+                const curRot = activePanel.bgRotation ?? 0;
+                const curOpacityPct = Math.round((activePanel.bgOpacity ?? 1) * 100);
 
-                  <div style={{ display: 'flex', gap: '6px' }}>
-                    <button
-                      type="button"
-                      onClick={() => fileInputRef.current?.click()}
-                      style={{
-                        flex: 1,
-                        padding: '7px 10px',
-                        fontSize: '11px',
-                        fontWeight: '800',
-                        borderRadius: '7px',
-                        border: '1px solid #E4572E',
-                        background: '#E4572E',
-                        color: '#FFFFFF',
-                        cursor: 'pointer',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        gap: '6px'
-                      }}
-                    >
-                      <Upload size={13} />
-                      <span>{designConfig.a4Print?.uploadedFileUrl ? 'Replace A4 Artwork' : 'Upload A4 Artwork'}</span>
-                    </button>
-                    {designConfig.a4Print?.uploadedFileUrl && (
+                return (
+                  <div style={{
+                    marginBottom: '14px',
+                    padding: '11px',
+                    borderRadius: '10px',
+                    background: hasUploadedArtwork || currentKey === 'a4Print' ? '#FFF8F5' : '#FAF8F5',
+                    border: hasUploadedArtwork || currentKey === 'a4Print' ? '1.5px solid #FDBA74' : '1px solid #E8E4DE',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: '9px'
+                  }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' }}>
+                      <div>
+                        <span style={{ fontSize: '11.5px', fontWeight: '800', color: '#9A3412', display: 'block' }}>
+                          🖼️ {panelLabel} Artwork ({panelDimW}&quot; × {panelDimH}&quot;)
+                        </span>
+                        <span style={{ fontSize: '9.5px', color: '#6B7280' }}>
+                          {hasUploadedArtwork ? 'Drag on canvas or use precision position controls below' : 'Upload artwork PNG/JPG to position, scale, rotate & align'}
+                        </span>
+                      </div>
                       <button
                         type="button"
-                        onClick={() => updateActivePanel({ uploadedFileUrl: null })}
+                        onClick={() => setArtboardFillModal({ isOpen: true, panelKey: currentKey })}
                         style={{
-                          padding: '7px 10px',
-                          fontSize: '11px',
+                          padding: '4px 8px',
+                          fontSize: '10px',
                           fontWeight: '700',
-                          borderRadius: '7px',
-                          border: '1px solid #FECACA',
-                          background: '#FEF2F2',
-                          color: '#DC2626',
-                          cursor: 'pointer'
+                          borderRadius: '6px',
+                          border: '1px solid #E2DED7',
+                          background: '#FFFFFF',
+                          color: '#374151',
+                          cursor: 'pointer',
+                          flexShrink: 0
                         }}
                       >
-                        Clear
+                        Fill / Color
                       </button>
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        style={{
+                          flex: 1,
+                          padding: '7px 10px',
+                          fontSize: '11px',
+                          fontWeight: '800',
+                          borderRadius: '7px',
+                          border: '1px solid #E4572E',
+                          background: '#E4572E',
+                          color: '#FFFFFF',
+                          cursor: 'pointer',
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '6px'
+                        }}
+                      >
+                        <Upload size={13} />
+                        <span>{hasUploadedArtwork ? 'Replace Artwork' : `Upload ${panelLabel} Artwork`}</span>
+                      </button>
+                      {hasUploadedArtwork && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => setEditArtworkMode(prev => !prev)}
+                            style={{
+                              padding: '7px 9px',
+                              fontSize: '10.5px',
+                              fontWeight: '800',
+                              borderRadius: '7px',
+                              border: editArtworkMode ? '1.5px solid #0284C7' : '1px solid #CBD5E1',
+                              background: editArtworkMode ? '#0284C7' : '#FFFFFF',
+                              color: editArtworkMode ? '#FFFFFF' : '#1E293B',
+                              cursor: 'pointer'
+                            }}
+                            title="Toggle direct mouse drag of uploaded artwork on the canvas (or hold Alt + drag anytime)"
+                          >
+                            {editArtworkMode ? '✋ Moving Art ON' : '✋ Move on Canvas'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditArtworkMode(false);
+                              if (currentKey.startsWith('sleeve')) {
+                                updateActivePanel(
+                                  previewSleeveType === 'full'
+                                    ? { uploadedFileFullUrl: null, uploadedFileUrl: null }
+                                    : { uploadedFileHalfUrl: null, uploadedFileUrl: null }
+                                );
+                              } else {
+                                updateActivePanel({ uploadedFileUrl: null });
+                              }
+                            }}
+                            style={{
+                              padding: '7px 9px',
+                              fontSize: '10.5px',
+                              fontWeight: '700',
+                              borderRadius: '7px',
+                              border: '1px solid #FECACA',
+                              background: '#FEF2F2',
+                              color: '#DC2626',
+                              cursor: 'pointer'
+                            }}
+                          >
+                            Clear
+                          </button>
+                        </>
+                      )}
+                    </div>
+
+                    {(hasUploadedArtwork || currentKey === 'a4Print') && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '8px', borderTop: '1px dashed #FED7AA' }}>
+                        {/* 1. Quick Fit Presets + Backing Color */}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '4px', flexWrap: 'wrap' }}>
+                          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
+                            <button type="button" onClick={() => snapPanelArtwork('contain')} style={{ padding: '3px 7px', fontSize: '9.5px', fontWeight: '800', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }} title="Fit whole artwork proportionally centered inside panel">Contain</button>
+                            <button type="button" onClick={() => snapPanelArtwork('cover')} style={{ padding: '3px 7px', fontSize: '9.5px', fontWeight: '800', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }} title="Fill entire panel proportionally without distortion">Cover Bleed</button>
+                            <button type="button" onClick={() => snapPanelArtwork('stretch')} style={{ padding: '3px 7px', fontSize: '9.5px', fontWeight: '800', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }} title="Stretch exactly to panel dimensions">Fit 100%</button>
+                            <button type="button" onClick={() => snapPanelArtwork('dpi100')} style={{ padding: '3px 7px', fontSize: '9.5px', fontWeight: '800', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }} title="Reset to exact 300 DPI size & center">300 DPI</button>
+                          </div>
+                          <label style={{ display: 'flex', alignItems: 'center', gap: '4px', fontSize: '9.5px', fontWeight: '700', color: '#4B5563', cursor: 'pointer' }} title="Panel background color behind transparent PNG artwork">
+                            <span>BG:</span>
+                            <input
+                              type="color"
+                              value={activePanel.generatedColor1 || '#ffffff'}
+                              onChange={(e) => updateActivePanel({ generatedColor1: e.target.value })}
+                              style={{ width: '20px', height: '18px', padding: 0, border: '1px solid #D1D5DB', borderRadius: '4px', cursor: 'pointer' }}
+                            />
+                          </label>
+                        </div>
+
+                        {/* 2. Scale % Slider (Centered Scaling) */}
+                        <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '7px', padding: '7px 8px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '10px', fontWeight: '800', color: '#E4572E', marginBottom: '2px' }}>
+                            <span>Artwork Scale (% of Panel Width):</span>
+                            <span style={{ fontFamily: 'monospace' }}>{curScalePct}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            min="10"
+                            max="250"
+                            step="1"
+                            value={Math.min(250, Math.max(10, curScalePct))}
+                            onChange={(e) => scalePanelArtwork(parseInt(e.target.value) || 100)}
+                          />
+                        </div>
+
+                        {/* 3. 3x3 Quick Snap Grid + Fine Arrow Nudge Pad */}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px' }}>
+                          <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '7px', padding: '7px' }}>
+                            <span style={{ fontSize: '9.5px', fontWeight: '800', color: '#374151', display: 'block', marginBottom: '5px' }}>Snap Anchor (9-Point)</span>
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '3px' }}>
+                              {([
+                                ['topLeft', '↖'], ['topCenter', '↑'], ['topRight', '↗'],
+                                ['midLeft', '←'], ['center', '⊕'], ['midRight', '→'],
+                                ['botLeft', '↙'], ['botCenter', '↓'], ['botRight', '↘'],
+                              ] as const).map(([anchorKey, symbol]) => (
+                                <button
+                                  key={anchorKey}
+                                  type="button"
+                                  onClick={() => snapPanelArtwork(anchorKey)}
+                                  style={{
+                                    padding: '3px 0',
+                                    fontSize: '11px',
+                                    fontWeight: '800',
+                                    borderRadius: '4px',
+                                    border: anchorKey === 'center' ? '1px solid #E4572E' : '1px solid #E5E7EB',
+                                    background: anchorKey === 'center' ? '#FFF0EB' : '#F9FAFB',
+                                    color: anchorKey === 'center' ? '#E4572E' : '#374151',
+                                    cursor: 'pointer'
+                                  }}
+                                  title={`Snap to ${anchorKey}`}
+                                >
+                                  {symbol}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '7px', padding: '7px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '4px' }}>
+                              <span style={{ fontSize: '9.5px', fontWeight: '800', color: '#374151' }}>Nudge</span>
+                              <select
+                                value={artworkNudgeStep}
+                                onChange={(e) => setArtworkNudgeStep(parseFloat(e.target.value))}
+                                style={{ fontSize: '9px', fontWeight: '700', padding: '1px 3px', borderRadius: '4px', border: '1px solid #D1D5DB', background: '#F9FAFB' }}
+                              >
+                                <option value={0.05}>0.05&quot;</option>
+                                <option value={0.1}>0.10&quot;</option>
+                                <option value={0.25}>0.25&quot;</option>
+                                <option value={0.5}>0.50&quot;</option>
+                              </select>
+                            </div>
+                            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '3px', alignItems: 'center' }}>
+                              <span />
+                              <button type="button" onClick={() => nudgePanelArtwork(0, -artworkNudgeStep)} style={{ padding: '3px 0', fontSize: '11px', fontWeight: '800', borderRadius: '4px', border: '1px solid #E5E7EB', background: '#F9FAFB', cursor: 'pointer' }} title="Move Up">↑</button>
+                              <span />
+                              <button type="button" onClick={() => nudgePanelArtwork(-artworkNudgeStep, 0)} style={{ padding: '3px 0', fontSize: '11px', fontWeight: '800', borderRadius: '4px', border: '1px solid #E5E7EB', background: '#F9FAFB', cursor: 'pointer' }} title="Move Left">←</button>
+                              <button type="button" onClick={() => snapPanelArtwork('center')} style={{ padding: '3px 0', fontSize: '9px', fontWeight: '800', borderRadius: '4px', border: '1px solid #E4572E', background: '#FFF0EB', color: '#E4572E', cursor: 'pointer' }} title="Center Artwork">Mid</button>
+                              <button type="button" onClick={() => nudgePanelArtwork(artworkNudgeStep, 0)} style={{ padding: '3px 0', fontSize: '11px', fontWeight: '800', borderRadius: '4px', border: '1px solid #E5E7EB', background: '#F9FAFB', cursor: 'pointer' }} title="Move Right">→</button>
+                              <span />
+                              <button type="button" onClick={() => nudgePanelArtwork(0, artworkNudgeStep)} style={{ padding: '3px 0', fontSize: '11px', fontWeight: '800', borderRadius: '4px', border: '1px solid #E5E7EB', background: '#F9FAFB', cursor: 'pointer' }} title="Move Down">↓</button>
+                              <span />
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* 4. Position X / Y Sliders & Exact Inches */}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                          <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '6px', padding: '5px 7px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '9.5px', fontWeight: '700', color: '#4B5563', marginBottom: '2px' }}>
+                              <span>Pos X (in)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={curBgX}
+                                onChange={(e) => updateBackgroundConfig({ bgX: parseFloat(e.target.value) || 0 })}
+                                style={{ width: '48px', padding: '1px 4px', fontSize: '10px', fontFamily: 'monospace', fontWeight: '800', border: '1px solid #D1D5DB', borderRadius: '4px', textAlign: 'right' }}
+                              />
+                            </div>
+                            <input
+                              type="range"
+                              min={-panelDimW}
+                              max={panelDimW}
+                              step="0.1"
+                              value={curBgX}
+                              onChange={(e) => updateBackgroundConfig({ bgX: parseFloat(e.target.value) })}
+                            />
+                          </div>
+                          <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '6px', padding: '5px 7px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '9.5px', fontWeight: '700', color: '#4B5563', marginBottom: '2px' }}>
+                              <span>Pos Y (in)</span>
+                              <input
+                                type="number"
+                                step="0.1"
+                                value={curBgY}
+                                onChange={(e) => updateBackgroundConfig({ bgY: parseFloat(e.target.value) || 0 })}
+                                style={{ width: '48px', padding: '1px 4px', fontSize: '10px', fontFamily: 'monospace', fontWeight: '800', border: '1px solid #D1D5DB', borderRadius: '4px', textAlign: 'right' }}
+                              />
+                            </div>
+                            <input
+                              type="range"
+                              min={-panelDimH}
+                              max={panelDimH}
+                              step="0.1"
+                              value={curBgY}
+                              onChange={(e) => updateBackgroundConfig({ bgY: parseFloat(e.target.value) })}
+                            />
+                          </div>
+                        </div>
+
+                        {/* 5. Exact Width & Height + Lock Aspect Ratio */}
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                          <div style={{ flex: 1 }}>
+                            <label style={{ fontSize: '9.5px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '1px' }}>Width (in)</label>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0.5"
+                              value={curBgW}
+                              onChange={(e) => updateBackgroundConfig({ bgWidth: parseFloat(e.target.value) || 0.5 })}
+                              className="form-input"
+                              style={{ padding: '4px 6px', fontSize: '11px' }}
+                            />
+                          </div>
+                          <div style={{ flex: 1 }}>
+                            <label style={{ fontSize: '9.5px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '1px' }}>Height (in)</label>
+                            <input
+                              type="number"
+                              step="0.1"
+                              min="0.5"
+                              value={curBgH}
+                              onChange={(e) => updateBackgroundConfig({ bgHeight: parseFloat(e.target.value) || 0.5 })}
+                              className="form-input"
+                              style={{ padding: '4px 6px', fontSize: '11px' }}
+                            />
+                          </div>
+                          <label style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '2px', fontSize: '9px', fontWeight: '800', color: '#374151', cursor: 'pointer', paddingTop: '10px' }} title="Lock image proportions when resizing Width or Height">
+                            <input
+                              type="checkbox"
+                              checked={activePanel.bgLockAspectRatio ?? true}
+                              onChange={(e) => updateBackgroundConfig({ bgLockAspectRatio: e.target.checked })}
+                            />
+                            <span>Lock</span>
+                          </label>
+                        </div>
+
+                        {/* 6. Rotation, Flip H/V & Opacity */}
+                        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                          <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '6px', padding: '5px 7px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '9.5px', fontWeight: '700', color: '#4B5563', marginBottom: '2px' }}>
+                              <span>Rotate: <strong className="font-mono">{curRot}°</strong></span>
+                              <div style={{ display: 'flex', gap: '3px' }}>
+                                <button type="button" onClick={() => updateBackgroundConfig({ bgRotation: ((curRot + 90 + 180) % 360) - 180 })} style={{ fontSize: '9px', fontWeight: '800', padding: '1px 4px', borderRadius: '3px', border: '1px solid #D1D5DB', background: '#F9FAFB', cursor: 'pointer' }}>+90°</button>
+                                <button type="button" onClick={() => updateBackgroundConfig({ bgRotation: 0 })} style={{ fontSize: '9px', fontWeight: '800', padding: '1px 4px', borderRadius: '3px', border: '1px solid #D1D5DB', background: '#F9FAFB', cursor: 'pointer' }}>0°</button>
+                              </div>
+                            </div>
+                            <input
+                              type="range"
+                              min="-180"
+                              max="180"
+                              step="1"
+                              value={curRot}
+                              onChange={(e) => updateBackgroundConfig({ bgRotation: parseInt(e.target.value) || 0 })}
+                            />
+                          </div>
+
+                          <div style={{ background: '#FFFFFF', border: '1px solid #E8E4DE', borderRadius: '6px', padding: '5px 7px', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '9.5px', fontWeight: '700', color: '#4B5563', marginBottom: '2px' }}>
+                              <span>Opacity: <strong className="font-mono">{curOpacityPct}%</strong></span>
+                              <div style={{ display: 'flex', gap: '3px' }}>
+                                <button
+                                  type="button"
+                                  onClick={() => updateBackgroundConfig({ bgFlipX: !(activePanel.bgFlipX ?? false) })}
+                                  style={{
+                                    fontSize: '9.5px', fontWeight: '800', padding: '1px 5px', borderRadius: '4px', cursor: 'pointer',
+                                    border: activePanel.bgFlipX ? '1px solid #E4572E' : '1px solid #D1D5DB',
+                                    background: activePanel.bgFlipX ? '#FFF0EB' : '#F9FAFB',
+                                    color: activePanel.bgFlipX ? '#E4572E' : '#374151'
+                                  }}
+                                  title="Mirror Artwork Horizontally"
+                                >⇄</button>
+                                <button
+                                  type="button"
+                                  onClick={() => updateBackgroundConfig({ bgFlipY: !(activePanel.bgFlipY ?? false) })}
+                                  style={{
+                                    fontSize: '9.5px', fontWeight: '800', padding: '1px 5px', borderRadius: '4px', cursor: 'pointer',
+                                    border: activePanel.bgFlipY ? '1px solid #E4572E' : '1px solid #D1D5DB',
+                                    background: activePanel.bgFlipY ? '#FFF0EB' : '#F9FAFB',
+                                    color: activePanel.bgFlipY ? '#E4572E' : '#374151'
+                                  }}
+                                  title="Flip Artwork Vertically"
+                                >⇅</button>
+                              </div>
+                            </div>
+                            <input
+                              type="range"
+                              min="10"
+                              max="100"
+                              step="5"
+                              value={curOpacityPct}
+                              onChange={(e) => updateBackgroundConfig({ bgOpacity: (parseInt(e.target.value) || 100) / 100 })}
+                            />
+                          </div>
+                        </div>
+                      </div>
                     )}
                   </div>
-
-                  {/* Artwork Position & Size Controls (Inches on 10" x 11" A4 canvas) */}
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px', borderTop: '1px dashed #FED7AA' }}>
-                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10.5px', fontWeight: '700', color: '#374151', cursor: 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          checked={designConfig.a4Print?.bgLockAspectRatio ?? true}
-                          onChange={(e) => updateBackgroundConfig({ bgLockAspectRatio: e.target.checked })}
-                        />
-                        <span>Lock Proportions</span>
-                      </label>
-                      <div style={{ display: 'flex', gap: '4px' }}>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const w = designConfig.a4Print?.bgWidth ?? 10;
-                            const h = designConfig.a4Print?.bgHeight ?? 11;
-                            updateBackgroundConfig({
-                              bgX: parseFloat(((10 - w) / 2).toFixed(2)),
-                              bgY: parseFloat(((11 - h) / 2).toFixed(2))
-                            });
-                          }}
-                          style={{ padding: '2px 7px', fontSize: '9.5px', fontWeight: '700', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }}
-                        >
-                          Center
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => updateBackgroundConfig({ bgWidth: 10, bgHeight: 11, bgX: 0, bgY: 0 })}
-                          style={{ padding: '2px 7px', fontSize: '9.5px', fontWeight: '700', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }}
-                        >
-                          Fit 10×11&quot;
-                        </button>
-                      </div>
-                    </div>
-
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
-                      <div>
-                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Width (in)</label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0.5"
-                          value={designConfig.a4Print?.bgWidth ?? 10}
-                          onChange={(e) => updateBackgroundConfig({ bgWidth: parseFloat(e.target.value) || 0 })}
-                          className="form-input"
-                          style={{ padding: '4px 6px', fontSize: '11px' }}
-                        />
-                      </div>
-                      <div>
-                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Height (in)</label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          min="0.5"
-                          value={designConfig.a4Print?.bgHeight ?? 11}
-                          onChange={(e) => updateBackgroundConfig({ bgHeight: parseFloat(e.target.value) || 0 })}
-                          className="form-input"
-                          style={{ padding: '4px 6px', fontSize: '11px' }}
-                        />
-                      </div>
-                      <div>
-                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Pos X (in)</label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          value={designConfig.a4Print?.bgX ?? 0}
-                          onChange={(e) => updateBackgroundConfig({ bgX: parseFloat(e.target.value) || 0 })}
-                          className="form-input"
-                          style={{ padding: '4px 6px', fontSize: '11px' }}
-                        />
-                      </div>
-                      <div>
-                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Pos Y (in)</label>
-                        <input
-                          type="number"
-                          step="0.1"
-                          value={designConfig.a4Print?.bgY ?? 0}
-                          onChange={(e) => updateBackgroundConfig({ bgY: parseFloat(e.target.value) || 0 })}
-                          className="form-input"
-                          style={{ padding: '4px 6px', fontSize: '11px' }}
-                        />
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Sub-Tab Navigation Bar */}
               <div style={{ display: 'flex', gap: '4px', marginBottom: '14px', background: 'rgba(0,0,0,0.3)', padding: '4px', borderRadius: '8px', border: '1px solid var(--border-light)' }}>

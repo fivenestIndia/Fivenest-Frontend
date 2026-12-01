@@ -2584,7 +2584,15 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
           const bgX = (conf.bgX !== undefined ? conf.bgX : 0) * scaleDpi;
           const bgY = (conf.bgY !== undefined ? conf.bgY : 0) * scaleDpi;
 
-          ctx.drawImage(images.bg, bgX, bgY, bgW, bgH);
+          ctx.save();
+          ctx.globalAlpha = conf.bgOpacity !== undefined ? conf.bgOpacity : 1;
+          ctx.translate(bgX + bgW / 2, bgY + bgH / 2);
+          if (conf.bgRotation) {
+            ctx.rotate((conf.bgRotation * Math.PI) / 180);
+          }
+          ctx.scale(conf.bgFlipX ? -1 : 1, conf.bgFlipY ? -1 : 1);
+          ctx.drawImage(images.bg, -bgW / 2, -bgH / 2, bgW, bgH);
+          ctx.restore();
         } else {
           // Render generated vectors at high-res
           const c1 = conf.generatedColor1 || '#ffffff';

@@ -97,6 +97,10 @@ export interface PanelConfig {
   bgX?: number;
   bgY?: number;
   bgLockAspectRatio?: boolean;
+  bgRotation?: number;
+  bgFlipX?: boolean;
+  bgFlipY?: boolean;
+  bgOpacity?: number;
   customWidth?: number;
   customHeight?: number;
 }
