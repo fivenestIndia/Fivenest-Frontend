@@ -567,7 +567,7 @@ const StrokeControlsManager: React.FC<StrokeControlsManagerProps> = ({
 
 export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfigChange, metadata, currentUser }) => {
   const [activeTab, setActiveTab] = useState<'front' | 'back' | 'dual' | 'collar' | 'sleeveLeft' | 'sleeveRight' | 'a4Print' | 'threeD'>('dual');
-  const [dualActivePanel, setDualActivePanel] = useState<'front' | 'back' | 'collar' | 'sleeveLeft' | 'sleeveRight'>('front');
+  const [dualActivePanel, setDualActivePanel] = useState<'front' | 'back' | 'collar' | 'sleeveLeft' | 'sleeveRight' | 'a4Print'>('front');
   const [previewName, setPreviewName] = useState<string>("FIVENEST");
   const [previewNumber, setPreviewNumber] = useState<string>("23");
   const [overlaySubTab, setOverlaySubTab] = useState<'name' | 'number' | 'logos' | 'sizeTag'>('name');
@@ -1251,6 +1251,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
   const leftSleeveCanvasRef = useRef<HTMLCanvasElement>(null);
   const rightSleeveCanvasRef = useRef<HTMLCanvasElement>(null);
   const collarCanvasRef = useRef<HTMLCanvasElement>(null);
+  const a4CanvasRef = useRef<HTMLCanvasElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const zipInputRef = useRef<HTMLInputElement>(null);
   const scrollWrapperRef = useRef<HTMLDivElement>(null);
@@ -1518,6 +1519,12 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
   const collarSpreadPhysicalH = 4.5;
   const collarSpreadWidth = Math.round(collarSpreadPhysicalW * scale);
   const collarSpreadHeight = Math.round(collarSpreadPhysicalH * scale);
+
+  // A4 Size Back Print dimensions for spread layout (10" x 11")
+  const a4SpreadPhysicalW = 10;
+  const a4SpreadPhysicalH = 11;
+  const a4SpreadWidth = Math.round(a4SpreadPhysicalW * scale);
+  const a4SpreadHeight = Math.round(a4SpreadPhysicalH * scale);
 
   const activePanel = activeTab === 'threeD'
     ? designConfig.front
@@ -2058,9 +2065,12 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
   };
 
   const updateBackgroundConfig = (fields: Partial<{ bgWidth: number; bgHeight: number; bgX: number; bgY: number; bgLockAspectRatio: boolean }>) => {
+    const targetTab = activeTab === 'threeD' ? 'front' : activeTab === 'dual' ? dualActivePanel : activeTab;
+    const defaultW = targetTab === 'a4Print' ? 10 : targetTab === 'collar' ? 18 : targetTab.startsWith('sleeve') ? 19 : physicalWidth;
+    const defaultH = targetTab === 'a4Print' ? 11 : targetTab === 'collar' ? 4.5 : targetTab.startsWith('sleeve') ? (previewSleeveType === 'full' ? 25 : 11) : physicalHeight;
     const current = {
-      bgWidth: activePanel.bgWidth ?? physicalWidth,
-      bgHeight: activePanel.bgHeight ?? physicalHeight,
+      bgWidth: activePanel.bgWidth ?? defaultW,
+      bgHeight: activePanel.bgHeight ?? defaultH,
       bgX: activePanel.bgX ?? 0,
       bgY: activePanel.bgY ?? 0,
       bgLockAspectRatio: activePanel.bgLockAspectRatio ?? true
@@ -4111,6 +4121,16 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
           renderPanelToCanvas('sleeveRight', rsCtx, sleeveSpreadWidth, sleeveSpreadHeight, scale, false);
         }
       }
+      // 5. A4 Size Back Print Panel (10" x 11")
+      if (a4CanvasRef.current) {
+        const a4Ctx = a4CanvasRef.current.getContext('2d');
+        if (a4Ctx) {
+          a4CanvasRef.current.width = Math.round((a4SpreadWidth + rulerOffset) * zoom);
+          a4CanvasRef.current.height = Math.round((a4SpreadHeight + rulerOffset) * zoom);
+          a4Ctx.scale(zoom, zoom);
+          renderPanelToCanvas('a4Print', a4Ctx, a4SpreadWidth, a4SpreadHeight, scale, false);
+        }
+      }
       return;
     }
 
@@ -4146,18 +4166,26 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
               uploadedFileHalfUrl: url
             });
           }
-        } else if (activeTab === 'a4Print') {
+        } else if (targetUpload === 'a4Print') {
           const img = new Image();
           img.onload = () => {
-            const targetW = parseFloat((img.naturalWidth / 300).toFixed(2));
-            const targetH = parseFloat((img.naturalHeight / 300).toFixed(2));
+            logoImagesRef.current[url] = img;
+            let targetW = parseFloat((img.naturalWidth / 300).toFixed(2));
+            let targetH = parseFloat((img.naturalHeight / 300).toFixed(2));
+            if (targetW > 10 || targetH > 11) {
+              const fitRatio = Math.min(10 / targetW, 11 / targetH);
+              targetW = parseFloat((targetW * fitRatio).toFixed(2));
+              targetH = parseFloat((targetH * fitRatio).toFixed(2));
+            }
+            const centerX = parseFloat(Math.max(0, (10 - targetW) / 2).toFixed(2));
+            const centerY = parseFloat(Math.max(0, (11 - targetH) / 2).toFixed(2));
             updateActivePanel({
               backgroundType: 'upload',
               uploadedFileUrl: url,
               bgWidth: targetW,
               bgHeight: targetH,
-              bgX: 0,
-              bgY: 0,
+              bgX: centerX,
+              bgY: centerY,
               bgLockAspectRatio: true
             });
           };
@@ -4768,9 +4796,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
       lastRightClickActionTimeRef.current = now;
 
       if (specificPanel && activeTab === 'dual' && dualActivePanel !== specificPanel) {
-        if (specificPanel !== 'a4Print') {
-          setDualActivePanel(specificPanel as 'front' | 'back' | 'sleeveLeft' | 'sleeveRight' | 'collar');
-        }
+        setDualActivePanel(specificPanel);
       }
 
       fileInputRef.current?.click();
@@ -4824,9 +4850,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     const panelConfig = (designConfig[targetPanelKey as keyof ArtDesignConfig] || activePanel) as PanelConfig;
 
     if (activeTab === 'dual' && specificPanel && dualActivePanel !== specificPanel) {
-      if (specificPanel !== 'a4Print') {
-        setDualActivePanel(specificPanel as 'front' | 'back' | 'sleeveLeft' | 'sleeveRight' | 'collar');
-      }
+      setDualActivePanel(specificPanel);
     }
 
     const rect = targetCanvas.getBoundingClientRect();
@@ -5098,9 +5122,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
 
     const targetPanelKey = specificPanel || (activeTab === 'dual' ? dualActivePanel : activeTab);
     if (specificPanel && activeTab === 'dual' && dualActivePanel !== specificPanel) {
-      if (specificPanel !== 'a4Print') {
-        setDualActivePanel(specificPanel as 'front' | 'back' | 'sleeveLeft' | 'sleeveRight' | 'collar');
-      }
+      setDualActivePanel(specificPanel);
     }
 
     const panelConfig = (designConfig[targetPanelKey as keyof ArtDesignConfig] || activePanel) as PanelConfig;
@@ -5189,8 +5211,8 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
       }
       e.preventDefault();
       e.stopPropagation();
-      if (specificPanel && activeTab === 'dual' && dualActivePanel !== specificPanel && specificPanel !== 'a4Print') {
-        setDualActivePanel(specificPanel as 'front' | 'back' | 'sleeveLeft' | 'sleeveRight' | 'collar');
+      if (specificPanel && activeTab === 'dual' && dualActivePanel !== specificPanel) {
+        setDualActivePanel(specificPanel);
       }
       setArtboardFillModal({
         isOpen: true,
@@ -5279,14 +5301,35 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
         hasMovedTextRef.current = true;
       }
 
-      const deltaPercentX = (deltaCanvasX / width) * 100;
-      const deltaPercentY = (deltaCanvasY / height) * 100;
+      const dragPanelW =
+        activeTab === 'dual'
+          ? targetPanelKey === 'a4Print'
+            ? a4SpreadWidth
+            : targetPanelKey === 'collar'
+            ? collarSpreadWidth
+            : targetPanelKey === 'sleeveLeft' || targetPanelKey === 'sleeveRight'
+            ? sleeveSpreadWidth
+            : width
+          : width;
+      const dragPanelH =
+        activeTab === 'dual'
+          ? targetPanelKey === 'a4Print'
+            ? a4SpreadHeight
+            : targetPanelKey === 'collar'
+            ? collarSpreadHeight
+            : targetPanelKey === 'sleeveLeft' || targetPanelKey === 'sleeveRight'
+            ? sleeveSpreadHeight
+            : height
+          : height;
+
+      const deltaPercentX = (deltaCanvasX / (dragPanelW || width)) * 100;
+      const deltaPercentY = (deltaCanvasY / (dragPanelH || height)) * 100;
 
       const newXPercent = Math.min(95, Math.max(5, Number((dragStartTextPosRef.current.x + deltaPercentX).toFixed(1))));
       const newYPercent = Math.min(95, Math.max(5, Number((dragStartTextPosRef.current.y + deltaPercentY).toFixed(1))));
 
       const configKey = activeTextLayer === 'name' ? 'nameConfig' : 'numberConfig';
-      const shouldMoveX = targetPanelKey === 'front' || (panelConfig[configKey] as TextConfig)?.xPos !== undefined;
+      const shouldMoveX = targetPanelKey === 'front' || targetPanelKey === 'a4Print' || (panelConfig[configKey] as TextConfig)?.xPos !== undefined;
 
       onDesignConfigChange({
         ...designConfig,
@@ -6364,6 +6407,83 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                           cursor: effectiveCanvasCursor,
                           width: `${Math.round((sleeveSpreadWidth + (rulersEnabled ? Math.round(0.55 * scale) : 0)) * zoom)}px`,
                           height: `${Math.round((sleeveSpreadHeight + (rulersEnabled ? Math.round(0.55 * scale) : 0)) * zoom)}px`,
+                          maxWidth: 'none',
+                          maxHeight: 'none',
+                          objectFit: 'fill',
+                          flexShrink: 0
+                        }} 
+                      />
+                    </div>
+                  </div>
+
+                  {/* 5. A4 SIZE BACK PRINT CANVAS (10" × 11") */}
+                  <div 
+                    style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', cursor: (spaceKeyPressed || isPanning) ? 'inherit' : 'pointer' }}
+                    onClick={(e) => {
+                      if (!spaceKeyPressed) {
+                        setDualActivePanel('a4Print');
+                        handleArtboardGestureClick(e, 'a4Print');
+                      }
+                    }}
+                  >
+                    <div 
+                      className={`px-3.5 py-1.5 rounded-full text-[11px] font-bold transition-all flex items-center gap-1.5 ${
+                        dualActivePanel === 'a4Print' 
+                          ? 'bg-[#E4572E] text-white shadow-md shadow-orange-500/30 ring-2 ring-orange-400/40' 
+                          : 'bg-white border border-[#D8D5CF] text-[#4B5563] shadow-sm hover:border-[#E4572E] hover:text-[#E4572E]'
+                      }`}
+                      title="A4 Size Back Print (10&quot; × 11&quot;) • Click to upload artwork & edit positions"
+                    >
+                      <span>A4 SIZE BACK (10" × 11")</span>
+                      {dualActivePanel === 'a4Print' && <span className="text-[10px] text-orange-200 font-semibold">• Active</span>}
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDualActivePanel('a4Print');
+                          setTimeout(() => fileInputRef.current?.click(), 0);
+                        }}
+                        className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-bold bg-black/10 hover:bg-black/20 transition-colors"
+                        title="Upload A4 Size Back Artwork (PNG/JPG)"
+                      >
+                        Upload
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDualActivePanel('a4Print');
+                          setArtboardFillModal({ isOpen: true, panelKey: 'a4Print' });
+                        }}
+                        className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-white/20 hover:bg-white/30 transition-colors"
+                        title="Open Fill Colors & Gradients"
+                      >
+                        Fill
+                      </button>
+                    </div>
+
+                    <div style={{ position: 'relative', display: 'inline-block' }}>
+                      <canvas 
+                        ref={a4CanvasRef} 
+                        onClick={(e) => handleArtboardGestureClick(e, 'a4Print')}
+                        onMouseDown={(e) => handleCanvasMouseDown(e, 'a4Print')}
+                        onMouseMove={(e) => handleCanvasMouseMove(e, 'a4Print')}
+                        onMouseUp={handleCanvasMouseUp}
+                        onMouseLeave={() => {
+                          setCursorPos(null);
+                          isDraggingTextRef.current = false;
+                          hasMovedTextRef.current = false;
+                        }}
+                        onContextMenu={(e) => handleCanvasContextMenu(e, 'a4Print')}
+                        onDoubleClick={(e) => handleCanvasDoubleClick(e, 'a4Print')}
+                        title="A4 Size Back (10&quot; × 11&quot;) - Double left-click for Popup Editor, double right-click to upload artwork"
+                        style={{ 
+                          borderRadius: '8px', 
+                          border: dualActivePanel === 'a4Print' ? '2.5px solid #E4572E' : '1.5px solid #D8D5CF', 
+                          boxShadow: dualActivePanel === 'a4Print' ? '0 8px 30px rgba(228, 87, 46, 0.25), 0 2px 8px rgba(0,0,0,0.06)' : '0 4px 16px rgba(0,0,0,0.06)',
+                          cursor: effectiveCanvasCursor,
+                          width: `${Math.round((a4SpreadWidth + (rulersEnabled ? Math.round(0.55 * scale) : 0)) * zoom)}px`,
+                          height: `${Math.round((a4SpreadHeight + (rulersEnabled ? Math.round(0.55 * scale) : 0)) * zoom)}px`,
                           maxWidth: 'none',
                           maxHeight: 'none',
                           objectFit: 'fill',
@@ -7550,7 +7670,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
           {!collapsed.overlays && (
             <div>
               {/* Panel Switcher for Text Overlays */}
-              <div style={{ display: 'flex', gap: '6px', marginBottom: '14px', background: '#FAF8F5', padding: '4px', borderRadius: '8px', border: '1px solid #E8E4DE' }}>
+              <div style={{ display: 'flex', gap: '5px', marginBottom: '14px', background: '#FAF8F5', padding: '4px', borderRadius: '8px', border: '1px solid #E8E4DE' }}>
                 <button 
                   type="button"
                   onClick={() => {
@@ -7571,12 +7691,12 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    gap: '5px',
+                    gap: '4px',
                     transition: 'all 0.15s ease'
                   }}
                 >
                   <span>FRONT</span>
-                  {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') && <span style={{ fontSize: '9px', background: 'rgba(255,255,255,0.25)', color: '#fff', padding: '1px 5px', borderRadius: '3px' }}>EDITING</span>}
+                  {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') && <span style={{ fontSize: '8.5px', background: 'rgba(255,255,255,0.25)', color: '#fff', padding: '1px 4px', borderRadius: '3px' }}>EDIT</span>}
                 </button>
 
                 <button 
@@ -7599,15 +7719,213 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                     display: 'flex',
                     alignItems: 'center',
                     justifyContent: 'center',
-                    gap: '5px',
+                    gap: '4px',
                     transition: 'all 0.15s ease'
                   }}
                 >
                   <span>BACK</span>
-                  {(activeTab === 'dual' ? dualActivePanel === 'back' : activeTab === 'back') && <span style={{ fontSize: '9px', background: 'rgba(255,255,255,0.25)', color: '#fff', padding: '1px 5px', borderRadius: '3px' }}>EDITING</span>}
+                  {(activeTab === 'dual' ? dualActivePanel === 'back' : activeTab === 'back') && <span style={{ fontSize: '8.5px', background: 'rgba(255,255,255,0.25)', color: '#fff', padding: '1px 4px', borderRadius: '3px' }}>EDIT</span>}
                 </button>
 
+                <button 
+                  type="button"
+                  onClick={() => {
+                    if (activeTab === 'dual') setDualActivePanel('a4Print');
+                    else setActiveTab('a4Print');
+                    setPrefTrigger(prev => prev + 1);
+                  }}
+                  style={{
+                    flex: 1,
+                    padding: '7px 4px',
+                    fontSize: '11px',
+                    fontWeight: '800',
+                    borderRadius: '6px',
+                    border: (activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') ? '1px solid #E4572E' : '1px solid transparent',
+                    background: (activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') ? '#E4572E' : 'transparent',
+                    color: (activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') ? '#FFFFFF' : '#6B7280',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '4px',
+                    transition: 'all 0.15s ease'
+                  }}
+                  title="Edit A4 Size Back (10&quot; × 11&quot;) Artwork & Text Positions"
+                >
+                  <span>A4 SIZE</span>
+                  {(activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') && <span style={{ fontSize: '8.5px', background: 'rgba(255,255,255,0.25)', color: '#fff', padding: '1px 4px', borderRadius: '3px' }}>EDIT</span>}
+                </button>
               </div>
+
+              {/* A4 Size Back Artwork Upload & Position Editor */}
+              {(activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') && (
+                <div style={{
+                  marginBottom: '14px',
+                  padding: '12px',
+                  borderRadius: '10px',
+                  background: '#FFF8F5',
+                  border: '1.5px solid #FDBA74',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '10px'
+                }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <div>
+                      <span style={{ fontSize: '11.5px', fontWeight: '800', color: '#9A3412', display: 'block' }}>
+                        A4 Size Back Artwork (10&quot; × 11&quot;)
+                      </span>
+                      <span style={{ fontSize: '10px', color: '#6B7280' }}>
+                        Upload PNG/JPG artwork &amp; adjust exact print placement
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setArtboardFillModal({ isOpen: true, panelKey: 'a4Print' })}
+                      style={{
+                        padding: '4px 8px',
+                        fontSize: '10px',
+                        fontWeight: '700',
+                        borderRadius: '6px',
+                        border: '1px solid #E2DED7',
+                        background: '#FFFFFF',
+                        color: '#374151',
+                        cursor: 'pointer'
+                      }}
+                    >
+                      Fill / Color
+                    </button>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '6px' }}>
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      style={{
+                        flex: 1,
+                        padding: '7px 10px',
+                        fontSize: '11px',
+                        fontWeight: '800',
+                        borderRadius: '7px',
+                        border: '1px solid #E4572E',
+                        background: '#E4572E',
+                        color: '#FFFFFF',
+                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '6px'
+                      }}
+                    >
+                      <Upload size={13} />
+                      <span>{designConfig.a4Print?.uploadedFileUrl ? 'Replace A4 Artwork' : 'Upload A4 Artwork'}</span>
+                    </button>
+                    {designConfig.a4Print?.uploadedFileUrl && (
+                      <button
+                        type="button"
+                        onClick={() => updateActivePanel({ uploadedFileUrl: null })}
+                        style={{
+                          padding: '7px 10px',
+                          fontSize: '11px',
+                          fontWeight: '700',
+                          borderRadius: '7px',
+                          border: '1px solid #FECACA',
+                          background: '#FEF2F2',
+                          color: '#DC2626',
+                          cursor: 'pointer'
+                        }}
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Artwork Position & Size Controls (Inches on 10" x 11" A4 canvas) */}
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingTop: '6px', borderTop: '1px dashed #FED7AA' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: '6px', fontSize: '10.5px', fontWeight: '700', color: '#374151', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={designConfig.a4Print?.bgLockAspectRatio ?? true}
+                          onChange={(e) => updateBackgroundConfig({ bgLockAspectRatio: e.target.checked })}
+                        />
+                        <span>Lock Proportions</span>
+                      </label>
+                      <div style={{ display: 'flex', gap: '4px' }}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const w = designConfig.a4Print?.bgWidth ?? 10;
+                            const h = designConfig.a4Print?.bgHeight ?? 11;
+                            updateBackgroundConfig({
+                              bgX: parseFloat(((10 - w) / 2).toFixed(2)),
+                              bgY: parseFloat(((11 - h) / 2).toFixed(2))
+                            });
+                          }}
+                          style={{ padding: '2px 7px', fontSize: '9.5px', fontWeight: '700', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }}
+                        >
+                          Center
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateBackgroundConfig({ bgWidth: 10, bgHeight: 11, bgX: 0, bgY: 0 })}
+                          style={{ padding: '2px 7px', fontSize: '9.5px', fontWeight: '700', borderRadius: '5px', border: '1px solid #D1D5DB', background: '#FFFFFF', color: '#374151', cursor: 'pointer' }}
+                        >
+                          Fit 10×11&quot;
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '6px' }}>
+                      <div>
+                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Width (in)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0.5"
+                          value={designConfig.a4Print?.bgWidth ?? 10}
+                          onChange={(e) => updateBackgroundConfig({ bgWidth: parseFloat(e.target.value) || 0 })}
+                          className="form-input"
+                          style={{ padding: '4px 6px', fontSize: '11px' }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Height (in)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          min="0.5"
+                          value={designConfig.a4Print?.bgHeight ?? 11}
+                          onChange={(e) => updateBackgroundConfig({ bgHeight: parseFloat(e.target.value) || 0 })}
+                          className="form-input"
+                          style={{ padding: '4px 6px', fontSize: '11px' }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Pos X (in)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={designConfig.a4Print?.bgX ?? 0}
+                          onChange={(e) => updateBackgroundConfig({ bgX: parseFloat(e.target.value) || 0 })}
+                          className="form-input"
+                          style={{ padding: '4px 6px', fontSize: '11px' }}
+                        />
+                      </div>
+                      <div>
+                        <label style={{ fontSize: '10px', fontWeight: '700', color: '#6B7280', display: 'block', marginBottom: '2px' }}>Pos Y (in)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={designConfig.a4Print?.bgY ?? 0}
+                          onChange={(e) => updateBackgroundConfig({ bgY: parseFloat(e.target.value) || 0 })}
+                          className="form-input"
+                          style={{ padding: '4px 6px', fontSize: '11px' }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Sub-Tab Navigation Bar */}
               <div style={{ display: 'flex', gap: '4px', marginBottom: '14px', background: 'rgba(0,0,0,0.3)', padding: '4px', borderRadius: '8px', border: '1px solid var(--border-light)' }}>
@@ -7679,7 +7997,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <span style={{ fontWeight: 'bold', fontSize: '13px' }}>Player Name</span>
                     <span style={{ fontSize: '10px', color: '#00e5ff', fontWeight: '800', background: 'rgba(0,229,255,0.15)', padding: '2px 6px', borderRadius: '4px', border: '1px solid rgba(0,229,255,0.3)' }}>
-                      {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') ? 'FRONT PANEL' : 'BACK PANEL'}
+                      {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') ? 'FRONT PANEL' : (activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') ? 'A4 SIZE BACK' : 'BACK PANEL'}
                     </span>
                   </div>
                   <label className="checkbox-card" style={{ padding: '4px 8px', margin: 0, fontSize: '12px' }}>
@@ -7870,8 +8188,8 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                       )}
                     </div>
 
-                    {/* Horizontal Position (X%) - ONLY on Front Panel (when not in vertical mode) */}
-                    {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') && (
+                    {/* Horizontal Position (X%) - Front & A4 Size Panels */}
+                    {(activeTab === 'dual' ? (dualActivePanel === 'front' || dualActivePanel === 'a4Print') : (activeTab === 'front' || activeTab === 'a4Print')) && (
                       <div style={{ background: '#FFF4F0', border: '1px solid #F5C4B2', padding: '8px', borderRadius: '6px' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#E4572E', fontWeight: '700', marginBottom: '4px' }}>
                           <span>Horizontal Position (X%):</span>
@@ -8383,7 +8701,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <span style={{ fontWeight: 'bold', fontSize: '13px' }}>Player Number</span>
                     <span style={{ fontSize: '10px', color: '#00e5ff', fontWeight: '800', background: 'rgba(0,229,255,0.15)', padding: '2px 6px', borderRadius: '4px', border: '1px solid rgba(0,229,255,0.3)' }}>
-                      {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') ? 'FRONT PANEL' : 'BACK PANEL'}
+                      {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') ? 'FRONT PANEL' : (activeTab === 'dual' ? dualActivePanel === 'a4Print' : activeTab === 'a4Print') ? 'A4 SIZE BACK' : 'BACK PANEL'}
                     </span>
                   </div>
                   <label className="checkbox-card" style={{ padding: '4px 8px', margin: 0, fontSize: '12px' }}>
@@ -8422,8 +8740,8 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                       </div>
                     </div>
 
-                    {/* Horizontal Position (X%) - ONLY on Front Panel */}
-                    {(activeTab === 'dual' ? dualActivePanel === 'front' : activeTab === 'front') && (
+                    {/* Horizontal Position (X%) - Front & A4 Size Panels */}
+                    {(activeTab === 'dual' ? (dualActivePanel === 'front' || dualActivePanel === 'a4Print') : (activeTab === 'front' || activeTab === 'a4Print')) && (
                       <div style={{ background: '#FFF4F0', border: '1px solid #F5C4B2', padding: '8px', borderRadius: '6px' }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '11px', color: '#E4572E', fontWeight: '700', marginBottom: '4px' }}>
                           <span>Horizontal Position (X%):</span>
@@ -8872,7 +9190,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
 
                 <div style={{ display: overlaySubTab === "logos" ? "flex" : "none", flexDirection: "column", gap: "14px", paddingBottom: "8px" }}>
                   {/* Left Chest Logo */}
-                  {(activeTab === 'front' || activeTab === 'dual') && (
+                  {(activeTab === 'front' || activeTab === 'dual' || activeTab === 'a4Print') && (
                     <div style={{ background: 'rgba(255,255,255,0.02)', padding: '12px', borderRadius: '6px', border: '1px solid var(--border-light)' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
                         <span style={{ fontSize: '12px', fontWeight: 'bold' }}>Left Chest Logo / Crest</span>
