@@ -21,6 +21,15 @@ import {
   isSubscriptionActive
 } from '../../lib/subscriptionPlans';
 import { deductPromoBalance } from '../../lib/trialManager';
+import {
+  startVerifiedExportSession,
+  checkpointVerifiedExportSession,
+  completeVerifiedExportSession,
+  refundIncompleteExportSession,
+  triggerKeepaliveRefundOnExit,
+  recoverCrashedExportSessions,
+  type PendingExportHold
+} from '../../lib/exportHoldService';
 import { 
   getLocalPresets, 
   saveAdvancePreset, 
@@ -629,21 +638,40 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
   const [paymentCost, setPaymentCost] = useState<number>(0);
   const [paymentSummary, setPaymentSummary] = useState<PaymentSummaryInfo | null>(null);
   const pendingPaymentSummaryRef = useRef<PaymentSummaryInfo | null>(null);
-  const [pendingExportAction, setPendingExportAction] = useState<(() => Promise<void>) | null>(null);
-  const pendingExportActionRef = useRef<(() => Promise<void>) | null>(null);
+  const [pendingExportAction, setPendingExportAction] = useState<((exportSession?: PendingExportHold | null) => Promise<void>) | null>(null);
+  const pendingExportActionRef = useRef<((exportSession?: PendingExportHold | null) => Promise<void>) | null>(null);
+  const activeHoldSessionRef = useRef<PendingExportHold | null>(null);
+  const activeAuthTokenRef = useRef<string | null>(null);
   const [walletDeducting, setWalletDeducting] = useState<boolean>(false);
   const [simulatedPaymentLoading, setSimulatedPaymentLoading] = useState<boolean>(false);
   const [upiPaymentMethod, setUpiPaymentMethod] = useState<'wallet' | 'upi'>('wallet');
   // Custom top-up amount the user wants to add to wallet
   const [customTopupAmount, setCustomTopupAmount] = useState<string>('');
 
+  // Keepalive refund safety net if user reloads or closes a frozen Chrome tab mid-export
+  useEffect(() => {
+    const handlePageExit = () => {
+      if (activeHoldSessionRef.current) {
+        triggerKeepaliveRefundOnExit(activeHoldSessionRef.current, activeAuthTokenRef.current);
+      }
+    };
+    window.addEventListener('pagehide', handlePageExit);
+    window.addEventListener('beforeunload', handlePageExit);
+    return () => {
+      window.removeEventListener('pagehide', handlePageExit);
+      window.removeEventListener('beforeunload', handlePageExit);
+    };
+  }, []);
+
   const executePaymentWithWallet = async () => {
     // Verify live Supabase Auth session (never trust spoofed localStorage alone)
     let authUser: { id: string; email?: string } | null = null;
+    let accessToken: string | null = null;
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (session?.user?.id) {
         authUser = session.user;
+        accessToken = session.access_token || null;
       }
     } catch (authErr) {
       console.warn("Supabase session verification failed:", authErr);
@@ -652,7 +680,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     const isOwnerExempt = Boolean(
       authUser?.email && authUser.email.toLowerCase().trim() === 'fivenest.india@gmail.com'
     );
-    if (isOwnerExempt) {
+    if (isOwnerExempt || paymentCost <= 0) {
       setShowPaymentModal(false);
       pendingPaymentSummaryRef.current = null;
       setPaymentSummary(null);
@@ -660,7 +688,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
       if (action) {
         pendingExportActionRef.current = null;
         setPendingExportAction(null);
-        await action();
+        await action(null);
       }
       return;
     }
@@ -688,7 +716,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
         return `Exported ${descLabel} (${billing.a4Count} A4)`;
       })();
 
-      // 1. Fail-closed server-side credit deduction via Supabase RPC
+      // 1. Fail-closed server-side credit deduction via Supabase RPC (regular upfront debit)
       const { data: success, error } = await supabase.rpc('deduct_export_credits', {
         amount_to_deduct: paymentCost,
         export_desc: exportDescription
@@ -698,17 +726,23 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
         throw new Error(error?.message || 'Credit deduction failed or insufficient balance in server wallet.');
       }
 
+      // 2. Register verified hold before rendering starts (protects against crashes/freezes/failures)
+      activeAuthTokenRef.current = accessToken;
+      const holdSession = await startVerifiedExportSession({
+        userId: authUser.id,
+        amount: paymentCost,
+        description: exportDescription,
+        mode: activeSummary?.mode || 'studio',
+        totalJobs: activeSummary?.batchJobCount || 1
+      });
+      activeHoldSessionRef.current = holdSession;
+
       const details = await fetchUserWallet(authUser.id);
       const finalBalance = (details && typeof details.balance === 'number' && !isNaN(details.balance))
         ? details.balance
         : Math.max(0, Number((currentUser.balance - paymentCost).toFixed(2)));
 
-      // Record promotional trial balance deduction if active (non-blocking tracking)
-      if (authUser.email) {
-        deductPromoBalance(authUser.email, paymentCost, exportDescription).catch(() => {});
-      }
-
-      // 2. Update user state & localStorage cache
+      // 3. Update user state & localStorage cache
       const updatedUser = {
         ...currentUser,
         id: authUser.id,
@@ -727,19 +761,26 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
         window.dispatchEvent(new CustomEvent('fivenest_user_updated', { detail: updatedUser }));
       }
 
-      // 3. Close the modal
+      // 4. Close the modal
       setShowPaymentModal(false);
       pendingPaymentSummaryRef.current = null;
       setPaymentSummary(null);
 
-      // 4. Trigger the export action immediately
+      // 5. Trigger the verified export action immediately (auto-refunds if < 100%)
       const action = pendingExportActionRef.current || pendingExportAction;
       if (action) {
         pendingExportActionRef.current = null;
         setPendingExportAction(null);
-        await action();
+        try {
+          await action(holdSession);
+        } finally {
+          activeHoldSessionRef.current = null;
+        }
+      } else {
+        activeHoldSessionRef.current = null;
       }
     } catch (err: any) {
+      activeHoldSessionRef.current = null;
       console.error("Wallet payment execution failed:", err);
       alert(`Payment failed: ${err?.message || err}`);
     } finally {
@@ -753,10 +794,12 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     if (upiLoading) return;
 
     let authUser: { id: string; email?: string } | null = null;
+    let accessToken: string | null = null;
     try {
       const { data: { session } } = await supabase.auth.getSession();
       if (session?.user?.id) {
         authUser = session.user;
+        accessToken = session.access_token || null;
       }
     } catch {}
 
@@ -771,7 +814,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
       if (action) {
         pendingExportActionRef.current = null;
         setPendingExportAction(null);
-        await action();
+        await action(null);
       }
       return;
     }
@@ -810,6 +853,16 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
             return;
           }
 
+          activeAuthTokenRef.current = accessToken;
+          const holdSession = await startVerifiedExportSession({
+            userId: authUser!.id,
+            amount: paymentCost,
+            description: upiDescription,
+            mode: activeSummary?.mode || 'studio',
+            totalJobs: activeSummary?.batchJobCount || 1
+          });
+          activeHoldSessionRef.current = holdSession;
+
           const details = await fetchUserWallet(authUser!.id);
           if (details && typeof details.balance === 'number' && !isNaN(details.balance)) {
             serverBalance = details.balance;
@@ -834,12 +887,18 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
           pendingPaymentSummaryRef.current = null;
           setPaymentSummary(null);
 
-          // Trigger export immediately!
+          // Trigger verified export immediately!
           const action = pendingExportActionRef.current || pendingExportAction;
           if (action) {
             pendingExportActionRef.current = null;
             setPendingExportAction(null);
-            await action();
+            try {
+              await action(holdSession);
+            } finally {
+              activeHoldSessionRef.current = null;
+            }
+          } else {
+            activeHoldSessionRef.current = null;
           }
         },
         onError: (errMsg) => {
@@ -3214,6 +3273,8 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
 
       const zip = new JSZip();
       const fileExt = exportFormat === 'png' ? '.png' : exportFormat === 'tiff' ? '.tif' : '.jpg';
+      const cpuCores = typeof navigator !== 'undefined' ? (navigator.hardwareConcurrency || 4) : 4;
+      let lastHeartbeatAt = Date.now();
 
       for (let i = 0; i < renderActions.length; i++) {
         const action = renderActions[i];
@@ -3221,45 +3282,71 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
         const curPct = Math.round(15 + ((i / renderActions.length) * 65));
         setStatus(`Rendering ${action.folder || 'other'} panel: ${outFileName} (${i + 1}/${renderActions.length}) at ${activeDpi} DPI...`, curPct);
 
-        const gcYieldMs = (renderActions.length > 25 && i % 3 === 0) ? 50 : 10;
+        // Give low-spec / low-core CPUs (e.g. i3 4th Gen) breathing room to GC large 300 DPI canvases
+        const gcYieldMs = cpuCores <= 4 ? 45 : (renderActions.length > 25 && i % 3 === 0 ? 50 : 12);
         await new Promise(r => setTimeout(r, gcYieldMs));
 
+        if (activeHoldSessionRef.current && Date.now() - lastHeartbeatAt >= 35000) {
+          lastHeartbeatAt = Date.now();
+          checkpointVerifiedExportSession(activeHoldSessionRef.current).catch(() => {});
+        }
+
         const itemCanvas = await renderPanelGraphic(action.representativeItem, activeDpi, false, jobConfig, jobRecords, jobMeta);
-        let blob = await getCanvasBlobForFormat(itemCanvas, exportFormat, colorProfile, activeDpi);
+        try {
+          if (!itemCanvas || itemCanvas.width <= 0 || itemCanvas.height <= 0) {
+            throw new Error(`Browser ran out of graphics memory while rendering "${outFileName}".`);
+          }
 
-        if (exportFormat === 'jpg') {
-          blob = await injectJPDpi(blob, activeDpi);
+          let blob = await getCanvasBlobForFormat(itemCanvas, exportFormat, colorProfile, activeDpi);
+
+          if (exportFormat === 'jpg' && blob && blob.size > 0) {
+            blob = await injectJPDpi(blob, activeDpi);
+          }
+
+          if (!blob || blob.size <= 0) {
+            throw new Error(`Panel "${outFileName}" produced an empty file (Chrome memory limit reached).`);
+          }
+
+          if (action.folder) {
+            zip.folder(action.folder)?.file(outFileName, blob);
+          } else {
+            zip.file(outFileName, blob);
+          }
+        } finally {
+          if (itemCanvas) {
+            itemCanvas.width = 0;
+            itemCanvas.height = 0;
+          }
         }
-
-        if (action.folder) {
-          zip.folder(action.folder)?.file(outFileName, blob);
-        } else {
-          zip.file(outFileName, blob);
-        }
-
-        itemCanvas.width = 0;
-        itemCanvas.height = 0;
       }
 
       setStatus("Compiling ZIP package...", 82);
       const content = await zip.generateAsync(
-        { type: "blob", compression: "DEFLATE", compressionOptions: { level: 4 } },
+        { type: "blob", compression: "DEFLATE", compressionOptions: { level: cpuCores <= 4 ? 2 : 4 } },
         (meta) => {
           setStatus(`Compiling ZIP package (${Math.round(meta.percent)}%)...`, Math.round(82 + (meta.percent * 0.12)));
         }
       );
-      
+
+      if (!content || content.size <= 0) {
+        throw new Error("Compiled ZIP archive was empty.");
+      }
+
       const cleanFileJob = (jobName || `${cleanCust}_${cleanOrder}`).replace(/[\/\\:*?"<>|]/g, "_").trim();
+      const objUrl = URL.createObjectURL(content);
       const link = document.createElement('a');
-      link.href = URL.createObjectURL(content);
+      link.href = objUrl;
       link.download = testMode 
         ? `${cleanFileJob}_72DPI_Test_Panels.zip`
         : `${cleanFileJob}_Sublimation_Panels.zip`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
+      setTimeout(() => {
+        try { URL.revokeObjectURL(objUrl); } catch {}
+      }, 15000);
 
-      // Auto-log Print Production Export Billing Entry
+      // Auto-log Print Production Export Billing Entry only after 100% completion
       logPrintProductionExportBillingEntry(billedUnitCount, jobMeta, physicalJerseyCount, jobConfig, jobRecords);
 
       setStatus("Export complete!", 100);
@@ -3290,10 +3377,57 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     manualGrid: {}
   };
 
+  // Shared 100%-completion gate & automatic refund helper for single-job exports
+  const runVerifiedSingleExport = async (
+    exportSession: PendingExportHold | null | undefined,
+    runPackage: () => Promise<boolean>
+  ) => {
+    try {
+      const completed = await runPackage();
+      if (!completed) {
+        throw new Error("Export stopped before reaching 100% completion.");
+      }
+
+      if (exportSession) {
+        await completeVerifiedExportSession(exportSession);
+        if (currentUser?.email) {
+          deductPromoBalance(currentUser.email, exportSession.amount, exportSession.description).catch(() => {});
+        }
+      }
+
+      confetti({
+        particleCount: 150,
+        spread: 80,
+        origin: { y: 0.5 }
+      });
+    } catch (err: any) {
+      const errMsg = err?.message || String(err || "Unknown export error");
+      if (exportSession) {
+        const refundRes = await refundIncompleteExportSession(exportSession, 0, errMsg);
+        if (refundRes.success) {
+          if (typeof refundRes.newBalance === 'number' && currentUser) {
+            onUserChange({ ...currentUser, balance: refundRes.newBalance });
+          }
+          if (refundRes.refundedAmount > 0) {
+            alert(
+              `Export stopped before 100% completion:\n${errMsg}\n\n✅ ₹${refundRes.refundedAmount.toFixed(2)} has been refunded immediately to your wallet${typeof refundRes.newBalance === 'number' ? ` (Balance: ₹${refundRes.newBalance.toFixed(2)})` : ''}.`
+            );
+            return;
+          }
+        }
+        alert(
+          `Export stopped before 100% completion:\n${errMsg}\n\nℹ️ ${refundRes.error || 'Reloading this page while signed in will automatically refund your wallet.'}`
+        );
+        return;
+      }
+      alert(`Export failed: ${errMsg}`);
+    }
+  };
+
   // Shared payment verification & checkout launcher for Studio, Single Preset, and Batch Exports
   const initiatePaidExport = async (
     cost: number,
-    executeAction: () => Promise<void>,
+    executeAction: (exportSession?: PendingExportHold | null) => Promise<void>,
     summary: PaymentSummaryInfo
   ) => {
     let authUser: { id: string; email?: string } | null = null;
@@ -3309,7 +3443,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     );
 
     if (testMode || cost <= 0 || isOwnerExempt) {
-      await executeAction();
+      await executeAction(null);
       return;
     }
 
@@ -3365,13 +3499,10 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
       : `${billing.totalJerseys} jerseys`;
     const freePanelsCount = billing.exportItems.filter(item => item.panelType !== 'back' && item.panelType !== 'a4-print').length;
 
-    const executePresetExport = async () => {
-      try {
-        await executeExportJobPackage(preset.config, jobRecords, jobMeta, preset.name);
-        confetti({ particleCount: 150, spread: 80, origin: { y: 0.5 } });
-      } catch (err: any) {
-        alert(`Export failed: ${err?.message || err}`);
-      }
+    const executePresetExport = async (exportSession?: PendingExportHold | null) => {
+      await runVerifiedSingleExport(exportSession, () =>
+        executeExportJobPackage(preset.config, jobRecords, jobMeta, preset.name)
+      );
     };
 
     await initiatePaidExport(presetCost, executePresetExport, {
@@ -3387,7 +3518,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     });
   };
 
-  // Continuous Multi-Job Batch Auto-Export Handler (charges upfront before running queue)
+  // Continuous Multi-Job Batch Auto-Export Handler (charges upfront, settles completed jobs & auto-refunds uncompleted jobs)
   const handleRunContinuousBatchExport = async () => {
     const selectedPresets = advancePresets.filter(p => selectedPresetIds.includes(p.id) && isPresetValid(p));
     if (selectedPresets.length === 0) {
@@ -3421,17 +3552,20 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
       else hasNonQuick = true;
     }
 
-    const totalBatchCost = Number(
-      selectedPresets.reduce((acc, p, idx) => acc + calculateCost(p.records || [], buildPresetMeta(p, idx), p.config), 0).toFixed(2)
+    const jobCosts = selectedPresets.map((p, idx) =>
+      Number(calculateCost(p.records || [], buildPresetMeta(p, idx), p.config).toFixed(2))
     );
+    const totalBatchCost = Number(jobCosts.reduce((acc, c) => acc + c, 0).toFixed(2));
 
-    const executeBatchExport = async () => {
+    const executeBatchExport = async (exportSession?: PendingExportHold | null) => {
       setIsBatchExporting(true);
       setShowBatchModal(true);
       setBatchTotalJobs(selectedPresets.length);
       abortBatchRef.current = false;
 
       let successfulCount = 0;
+      let completedAmount = 0;
+      let refundMessage = '';
       try {
         for (let i = 0; i < selectedPresets.length; i++) {
           if (abortBatchRef.current) {
@@ -3450,7 +3584,7 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
           const jobMeta = buildPresetMeta(preset, i);
 
           try {
-            await executeExportJobPackage(
+            const ok = await executeExportJobPackage(
               jobConfig,
               jobRecords,
               jobMeta,
@@ -3460,24 +3594,55 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
                 setBatchPanelPct(pct);
               }
             );
-            successfulCount++;
+            if (ok) {
+              successfulCount++;
+              completedAmount = Number((completedAmount + (jobCosts[i] || 0)).toFixed(2));
+              if (exportSession) {
+                await checkpointVerifiedExportSession(exportSession, completedAmount);
+              }
+            }
             if (i < selectedPresets.length - 1 && !abortBatchRef.current) {
               setBatchPanelStatus(`Finished "${preset.name}". Next job starting in 2 seconds...`);
               await new Promise(r => setTimeout(r, 2000));
             }
           } catch (jobErr: any) {
             console.error(`Failed to export preset ${preset.name}:`, jobErr);
-            alert(`Error exporting job "${preset.name}": ${jobErr?.message || jobErr}\n\nContinuing with remaining jobs...`);
+            alert(`Error exporting job "${preset.name}": ${jobErr?.message || jobErr}\n\nContinuing with remaining jobs (failed job will be refunded)...`);
           }
         }
 
         if (successfulCount > 0) {
           confetti({ particleCount: 180, spread: 90, origin: { y: 0.5 } });
         }
+
+        if (exportSession) {
+          if (successfulCount === selectedPresets.length) {
+            await completeVerifiedExportSession(exportSession);
+            if (currentUser?.email) {
+              deductPromoBalance(currentUser.email, exportSession.amount, exportSession.description).catch(() => {});
+            }
+          } else {
+            const reason = abortBatchRef.current
+              ? `Batch aborted after ${successfulCount}/${selectedPresets.length} jobs`
+              : `${selectedPresets.length - successfulCount} of ${selectedPresets.length} batch jobs did not complete 100%`;
+            const refundRes = await refundIncompleteExportSession(exportSession, completedAmount, reason);
+            if (refundRes.success && refundRes.refundedAmount > 0) {
+              if (typeof refundRes.newBalance === 'number' && currentUser) {
+                onUserChange({ ...currentUser, balance: refundRes.newBalance });
+              }
+              refundMessage = `\n\n✅ ₹${refundRes.refundedAmount.toFixed(2)} for uncompleted jobs has been refunded immediately to your wallet${completedAmount > 0 ? ` (₹${completedAmount.toFixed(2)} charged for ${successfulCount} completed jobs)` : ''}.`;
+            }
+            if (completedAmount > 0 && currentUser?.email) {
+              deductPromoBalance(currentUser.email, completedAmount, `${exportSession.description} (${successfulCount} completed)`).catch(() => {});
+            }
+          }
+        }
       } finally {
         setIsBatchExporting(false);
         setShowBatchModal(false);
-        alert(`🎉 Continuous Batch Export Complete!\n\nSuccessfully exported ${successfulCount} of ${selectedPresets.length} selected jobs.`);
+        alert(
+          `🎉 Continuous Batch Export Complete!\n\nSuccessfully exported ${successfulCount} of ${selectedPresets.length} selected jobs.${refundMessage}`
+        );
       }
     };
 
@@ -3516,17 +3681,10 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
     const cleanOrder = metadata.orderNum.replace(/[\/\\:*?"<>|]/g, "_").trim() || "01";
     const jobExportName = `${cleanCust}_${cleanOrder}`;
 
-    const executeExport = async () => {
-      try {
-        await executeExportJobPackage(designConfig, records, metadata, jobExportName);
-        confetti({
-          particleCount: 150,
-          spread: 80,
-          origin: { y: 0.5 }
-        });
-      } catch (err: any) {
-        alert(`Export failed: ${err?.message || err}`);
-      }
+    const executeExport = async (exportSession?: PendingExportHold | null) => {
+      await runVerifiedSingleExport(exportSession, () =>
+        executeExportJobPackage(designConfig, records, metadata, jobExportName)
+      );
     };
 
     const descCount = billing.isQuickSizeBilling

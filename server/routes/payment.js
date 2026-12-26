@@ -559,6 +559,522 @@ router.post("/verify-studio-payment", requireAuth, async (req, res) => {
   }
 });
 
+// ─── Verified Export Hold & Automatic Incomplete-Export Refund System ────────
+const exportSessionLocks = new Map();
 
+function withExportSessionLock(sessionId, fn) {
+  const prev = exportSessionLocks.get(sessionId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  exportSessionLocks.set(sessionId, next);
+  next.finally(() => {
+    if (exportSessionLocks.get(sessionId) === next) {
+      exportSessionLocks.delete(sessionId);
+    }
+  });
+  return next;
+}
+
+async function findExportHoldRow(supabaseAdmin, userId, exportSessionId) {
+  const { data, error } = await supabaseAdmin
+    .from("plugin_usage_logs")
+    .select("id, action, details, created_at")
+    .eq("user_id", userId)
+    .eq("plugin_type", "export_hold")
+    .order("created_at", { ascending: false })
+    .limit(100);
+
+  if (error || !Array.isArray(data)) return null;
+  return data.find((r) => r?.details?.exportSessionId === exportSessionId) || null;
+}
+
+async function verifyAndClaimUnlinkedDebitTx(supabaseAdmin, userId, expectedAmount, excludeSessionId = "") {
+  const sinceIso = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+
+  const { data: holds } = await supabaseAdmin
+    .from("plugin_usage_logs")
+    .select("details, created_at")
+    .eq("user_id", userId)
+    .eq("plugin_type", "export_hold")
+    .gte("created_at", sinceIso)
+    .limit(100);
+
+  const claimedTxIds = new Set();
+  (holds || []).forEach((h) => {
+    const sid = h?.details?.exportSessionId;
+    if (sid && sid !== excludeSessionId && h?.details?.debitTxId) {
+      claimedTxIds.add(String(h.details.debitTxId));
+    }
+  });
+
+  const { data: txs } = await supabaseAdmin
+    .from("credit_transactions")
+    .select("id, amount, description, created_at")
+    .eq("user_id", userId)
+    .eq("transaction_type", "export_debit")
+    .gte("created_at", sinceIso)
+    .order("created_at", { ascending: false })
+    .limit(30);
+
+  const match = (txs || []).find((tx) => {
+    if (!tx?.id || claimedTxIds.has(String(tx.id))) return false;
+    return Math.abs(Number(tx.amount) - Number(expectedAmount)) < 0.02;
+  });
+
+  return match || null;
+}
+
+async function settleIncompleteHoldRefund(supabaseAdmin, { userId, holdRow, completedAmountInput, reason }) {
+  const details = holdRow?.details || {};
+  const exportSessionId = String(details.exportSessionId || "");
+  if (!exportSessionId) {
+    return { status: 400, body: { success: false, error: "Invalid export hold session." } };
+  }
+
+  if (details.status === "completed") {
+    return { status: 200, body: { success: true, alreadySettled: true, status: "completed", refundedAmount: 0 } };
+  }
+  if (details.status === "refunded") {
+    const { data: wRow } = await supabaseAdmin
+      .from("wallet")
+      .select("balance")
+      .eq("user_id", userId)
+      .maybeSingle();
+    return {
+      status: 200,
+      body: {
+        success: true,
+        alreadySettled: true,
+        status: "refunded",
+        refundedAmount: Number(details.refundedAmount || 0),
+        newBalance: wRow?.balance !== undefined ? parseFloat(wRow.balance) : undefined,
+      },
+    };
+  }
+
+  // Ensure the hold is backed by an authoritative export_debit transaction
+  let debitTxId = details.debitTxId || null;
+  if (!debitTxId) {
+    const verifiedTx = await verifyAndClaimUnlinkedDebitTx(supabaseAdmin, userId, details.amount, exportSessionId);
+    if (!verifiedTx) {
+      return {
+        status: 400,
+        body: { success: false, error: "No matching wallet debit transaction found to verify this refund." },
+      };
+    }
+    debitTxId = String(verifiedTx.id);
+  }
+
+  // Idempotency double-check against credit_transactions ledger
+  const refTag = `[Ref:${exportSessionId}]`;
+  const { data: existingRefunds } = await supabaseAdmin
+    .from("credit_transactions")
+    .select("id, amount")
+    .eq("user_id", userId)
+    .eq("transaction_type", "refund_credit")
+    .ilike("description", `%${refTag}%`)
+    .limit(1);
+
+  if (existingRefunds && existingRefunds.length > 0) {
+    const { data: wRow } = await supabaseAdmin
+      .from("wallet")
+      .select("balance")
+      .eq("user_id", userId)
+      .maybeSingle();
+    return {
+      status: 200,
+      body: {
+        success: true,
+        alreadySettled: true,
+        status: "refunded",
+        refundedAmount: Number(existingRefunds[0].amount || 0),
+        newBalance: wRow?.balance !== undefined ? parseFloat(wRow.balance) : undefined,
+      },
+    };
+  }
+
+  const totalAmount = Math.round(Number(details.amount || 0) * 100) / 100;
+  const monotonicCompleted = Math.max(
+    Number(details.completedAmount || 0),
+    Math.min(totalAmount, Math.max(0, Number(completedAmountInput || 0)))
+  );
+  const completedAmount = Math.round(monotonicCompleted * 100) / 100;
+  const refundAmount = Math.round(Math.max(0, totalAmount - completedAmount) * 100) / 100;
+
+  if (refundAmount <= 0) {
+    await supabaseAdmin
+      .from("plugin_usage_logs")
+      .update({
+        action: "completed",
+        details: {
+          ...details,
+          debitTxId,
+          completedAmount: totalAmount,
+          refundedAmount: 0,
+          status: "completed",
+          completedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      })
+      .eq("id", holdRow.id);
+
+    return { status: 200, body: { success: true, status: "completed", refundedAmount: 0, completedAmount: totalAmount } };
+  }
+
+  // Step 1: Lock & mark hold as refunded FIRST to prevent concurrent duplicate refunds
+  const cleanReason = String(reason || "Incomplete export (<100%)").slice(0, 180);
+  const { error: lockErr } = await supabaseAdmin
+    .from("plugin_usage_logs")
+    .update({
+      action: "refunded",
+      details: {
+        ...details,
+        debitTxId,
+        completedAmount,
+        refundedAmount: refundAmount,
+        status: "refunded",
+        refundReason: cleanReason,
+        refundedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    })
+    .eq("id", holdRow.id);
+
+  if (lockErr) {
+    console.error("Failed to lock export_hold for refund:", lockErr);
+    return { status: 500, body: { success: false, error: "Could not lock export hold for refund." } };
+  }
+
+  // Step 2: Credit refund back to wallet
+  const { data: currentW } = await supabaseAdmin
+    .from("wallet")
+    .select("balance")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  const existingBal = currentW?.balance ? parseFloat(currentW.balance) : 0;
+  const newBalance = Math.round((existingBal + refundAmount) * 100) / 100;
+
+  const { error: walletErr } = await supabaseAdmin
+    .from("wallet")
+    .upsert(
+      { user_id: userId, balance: newBalance, updated_at: new Date().toISOString() },
+      { onConflict: "user_id" }
+    );
+
+  if (walletErr) {
+    console.error("Wallet credit failed during export refund:", walletErr);
+    return { status: 500, body: { success: false, error: "Failed to credit wallet refund." } };
+  }
+
+  // Step 3: Log refund ledger entry (uses transaction_type='refund_credit' so it never inflates export counts)
+  await supabaseAdmin.from("credit_transactions").insert({
+    user_id: userId,
+    amount: refundAmount,
+    transaction_type: "refund_credit",
+    description: `Auto-Refund (Incomplete <100%): ${details.description || "Production job"} — ${cleanReason} ${refTag}`,
+    created_at: new Date().toISOString(),
+  });
+
+  console.log(`[FiveNest Auto-Refund] Credited ₹${refundAmount} back to user ${userId} (balance: ₹${newBalance}) for ${exportSessionId}`);
+  return {
+    status: 200,
+    body: {
+      success: true,
+      status: "refunded",
+      refundedAmount: refundAmount,
+      completedAmount,
+      newBalance,
+    },
+  };
+}
+
+/**
+ * @route POST /api/payment/export-session/start
+ * @desc Register a verified hold right after upfront credit deduction, before rendering begins
+ */
+router.post("/export-session/start", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const { exportSessionId, amount, description, mode, totalJobs } = req.body || {};
+  const numAmount = Math.round(Number(amount) * 100) / 100;
+
+  if (!exportSessionId || !Number.isFinite(numAmount) || numAmount <= 0) {
+    return res.status(400).json({ success: false, error: "Valid exportSessionId and positive amount are required." });
+  }
+
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) {
+      return res.status(500).json({ success: false, error: "Supabase admin client not configured." });
+    }
+
+    const result = await withExportSessionLock(String(exportSessionId), async () => {
+      const existing = await findExportHoldRow(supabaseAdmin, userId, String(exportSessionId));
+      if (existing) {
+        return { status: 200, body: { success: true, hold: existing.details } };
+      }
+
+      const debitTx = await verifyAndClaimUnlinkedDebitTx(supabaseAdmin, userId, numAmount, String(exportSessionId));
+      if (!debitTx) {
+        return {
+          status: 400,
+          body: { success: false, error: "Matching wallet deduction transaction could not be verified yet." },
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const holdDetails = {
+        exportSessionId: String(exportSessionId),
+        debitTxId: String(debitTx.id),
+        amount: numAmount,
+        completedAmount: 0,
+        refundedAmount: 0,
+        status: "in_progress",
+        mode: String(mode || "studio"),
+        totalJobs: Number(totalJobs || 1),
+        description: String(description || "Web Studio Print Job").slice(0, 200),
+        startedAt: nowIso,
+        lastHeartbeatAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      const { error: insErr } = await supabaseAdmin.from("plugin_usage_logs").insert({
+        user_id: userId,
+        plugin_type: "export_hold",
+        action: "in_progress",
+        details: holdDetails,
+      });
+
+      if (insErr) {
+        return { status: 500, body: { success: false, error: insErr.message } };
+      }
+
+      return { status: 200, body: { success: true, hold: holdDetails } };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("Error starting export hold session:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * @route POST /api/payment/export-session/checkpoint
+ * @desc Update heartbeat or partial completed amount during batch/long exports
+ */
+router.post("/export-session/checkpoint", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const { exportSessionId, completedAmount } = req.body || {};
+  if (!exportSessionId) {
+    return res.status(400).json({ success: false, error: "exportSessionId is required." });
+  }
+
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) return res.status(500).json({ success: false, error: "Supabase admin not configured." });
+
+    const result = await withExportSessionLock(String(exportSessionId), async () => {
+      const holdRow = await findExportHoldRow(supabaseAdmin, userId, String(exportSessionId));
+      if (!holdRow) {
+        return { status: 404, body: { success: false, error: "Export hold not found." } };
+      }
+      const details = holdRow.details || {};
+      if (details.status !== "in_progress") {
+        return { status: 200, body: { success: true, status: details.status, hold: details } };
+      }
+
+      const totalAmount = Number(details.amount || 0);
+      const nextCompleted =
+        completedAmount !== undefined
+          ? Math.max(Number(details.completedAmount || 0), Math.min(totalAmount, Math.max(0, Number(completedAmount) || 0)))
+          : Number(details.completedAmount || 0);
+
+      const updatedDetails = {
+        ...details,
+        completedAmount: Math.round(nextCompleted * 100) / 100,
+        lastHeartbeatAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      await supabaseAdmin
+        .from("plugin_usage_logs")
+        .update({ details: updatedDetails })
+        .eq("id", holdRow.id);
+
+      return { status: 200, body: { success: true, hold: updatedDetails } };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * @route POST /api/payment/export-session/complete
+ * @desc Mark export 100% completed so deducted amount is finalized
+ */
+router.post("/export-session/complete", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const { exportSessionId } = req.body || {};
+  if (!exportSessionId) {
+    return res.status(400).json({ success: false, error: "exportSessionId is required." });
+  }
+
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) return res.status(500).json({ success: false, error: "Supabase admin not configured." });
+
+    const result = await withExportSessionLock(String(exportSessionId), async () => {
+      const holdRow = await findExportHoldRow(supabaseAdmin, userId, String(exportSessionId));
+      if (!holdRow) {
+        return { status: 200, body: { success: true, status: "completed" } };
+      }
+      const details = holdRow.details || {};
+      if (details.status === "refunded") {
+        return { status: 200, body: { success: false, status: "refunded", message: "Hold was already refunded." } };
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedDetails = {
+        ...details,
+        completedAmount: Number(details.amount || 0),
+        refundedAmount: 0,
+        status: "completed",
+        completedAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      await supabaseAdmin
+        .from("plugin_usage_logs")
+        .update({ action: "completed", details: updatedDetails })
+        .eq("id", holdRow.id);
+
+      return { status: 200, body: { success: true, status: "completed", hold: updatedDetails } };
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("Error completing export hold:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+/**
+ * @route POST /api/payment/export-session/refund
+ * @desc Immediately refund uncompleted amount if export fails or stops before 100%
+ */
+router.post("/export-session/refund", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const { exportSessionId, completedAmount, reason } = req.body || {};
+
+  if (!exportSessionId) {
+    return res.status(400).json({ success: false, error: "exportSessionId is required." });
+  }
+
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) return res.status(500).json({ success: false, error: "Supabase admin client not configured." });
+
+    const result = await withExportSessionLock(String(exportSessionId), async () => {
+      const holdRow = await findExportHoldRow(supabaseAdmin, userId, String(exportSessionId));
+      if (!holdRow) {
+        return { status: 404, body: { success: false, error: "Export hold record not found." } };
+      }
+
+      return settleIncompleteHoldRefund(supabaseAdmin, {
+        userId,
+        holdRow,
+        completedAmountInput: completedAmount,
+        reason,
+      });
+    });
+
+    return res.status(result.status).json(result.body);
+  } catch (err) {
+    console.error("Error refunding incomplete export session:", err);
+    return res.status(500).json({ success: false, error: err.message || "Refund failed." });
+  }
+});
+
+/**
+ * @route POST /api/payment/export-session/recover
+ * @desc Recover & refund any stuck/crashed in_progress holds (e.g. after Chrome freeze/crash)
+ */
+router.post("/export-session/recover", requireAuth, async (req, res) => {
+  const userId = req.user.id;
+  const deadSessions = Array.isArray(req.body?.deadSessions) ? req.body.deadSessions : [];
+  const deadMap = new Map(
+    deadSessions
+      .filter((s) => s && s.exportSessionId)
+      .map((s) => [String(s.exportSessionId), s])
+  );
+
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) return res.status(500).json({ success: false, error: "Supabase admin client not configured." });
+
+    const { data: openHolds } = await supabaseAdmin
+      .from("plugin_usage_logs")
+      .select("id, action, details, created_at")
+      .eq("user_id", userId)
+      .eq("plugin_type", "export_hold")
+      .eq("action", "in_progress")
+      .order("created_at", { ascending: false })
+      .limit(20);
+
+    const STALE_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes without heartbeat/completion
+    const now = Date.now();
+    const recoveredRefunds = [];
+    let latestBalance = undefined;
+
+    for (const row of openHolds || []) {
+      const sid = String(row?.details?.exportSessionId || "");
+      if (!sid) continue;
+
+      const deadHint = deadMap.get(sid);
+      const lastBeatMs = Date.parse(row?.details?.lastHeartbeatAt || row?.details?.startedAt || row.created_at) || 0;
+      const isStale = now - lastBeatMs >= STALE_TIMEOUT_MS;
+
+      if (!deadHint && !isStale) continue;
+
+      const settled = await withExportSessionLock(sid, async () => {
+        const freshRow = await findExportHoldRow(supabaseAdmin, userId, sid);
+        if (!freshRow || freshRow.details?.status !== "in_progress") return null;
+
+        return settleIncompleteHoldRefund(supabaseAdmin, {
+          userId,
+          holdRow: freshRow,
+          completedAmountInput: deadHint?.completedAmount ?? freshRow.details?.completedAmount ?? 0,
+          reason: deadHint
+            ? "Browser crashed or closed before 100% export completed"
+            : "Export session timed out before 100% completion",
+        });
+      });
+
+      if (settled?.body?.success && !settled.body.alreadySettled && Number(settled.body.refundedAmount) > 0) {
+        recoveredRefunds.push({
+          exportSessionId: sid,
+          refundedAmount: settled.body.refundedAmount,
+          description: row?.details?.description || "Export job",
+        });
+        if (settled.body.newBalance !== undefined) {
+          latestBalance = settled.body.newBalance;
+        }
+      }
+    }
+
+    const totalRefunded = Math.round(recoveredRefunds.reduce((s, r) => s + Number(r.refundedAmount || 0), 0) * 100) / 100;
+    return res.status(200).json({
+      success: true,
+      recoveredRefunds,
+      totalRefunded,
+      newBalance: latestBalance,
+    });
+  } catch (err) {
+    console.error("Error recovering crashed export holds:", err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
 
 export default router;

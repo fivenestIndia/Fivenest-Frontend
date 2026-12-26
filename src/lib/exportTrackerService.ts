@@ -178,8 +178,9 @@ export async function calculateAdminExportCounts(transactions?: any[]): Promise<
   if (Array.isArray(txList)) {
     txList.forEach(t => {
       const desc = t.description || '';
-      const type = t.transaction_type || '';
-      const isExportTx = type.includes('export') || desc.toLowerCase().includes('export');
+      const type = (t.transaction_type || '').toLowerCase();
+      const isRefund = type.includes('refund') || desc.toLowerCase().includes('auto-refund');
+      const isExportTx = !isRefund && (type.includes('export') || desc.toLowerCase().includes('export'));
       
       if (isExportTx) {
         allTimeJobs++;

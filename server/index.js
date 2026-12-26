@@ -99,7 +99,12 @@ const agentLimiter = rateLimit({
 });
 
 app.use('/api/', apiLimiter);
-app.use('/api/payment/', authLimiter);
+app.use('/api/payment/', (req, res, next) => {
+  if (req.path && req.path.startsWith('/export-session')) {
+    return next();
+  }
+  return authLimiter(req, res, next);
+});
 app.use('/api/account/', authLimiter);
 app.use('/api/agent/', agentLimiter);
 

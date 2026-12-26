@@ -1821,7 +1821,12 @@ export default function DesignDashboard() {
                     </tr>
                   ) : (
                     transactions.map((t, idx) => {
-                      const isCredit = t.transaction_type === 'topup' || t.transaction_type === 'admin_credit';
+                      const isCredit =
+                        t.transaction_type === 'topup' ||
+                        t.transaction_type === 'admin_credit' ||
+                        t.transaction_type === 'refund_credit' ||
+                        t.transaction_type === 'promo_trial_credit' ||
+                        String(t.transaction_type || '').toLowerCase().includes('refund');
                       return (
                         <tr key={t.id || idx} className="hover:bg-white/[0.02] transition-colors">
                           <td className="py-3.5 px-4">

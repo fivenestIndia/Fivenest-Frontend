@@ -20,6 +20,7 @@ import AccountMenu from '../components/auth/AccountMenu';
 import { canAccessOrderPortal, getSavedSubscription, isSubscriptionActive, type UserSubscriptionState } from '../lib/subscriptionPlans';
 import TrialOfferModal from '../components/studio/TrialOfferModal';
 import { getSavedTrialClaim, getTrialStatus, type TrialClaimRecord } from '../lib/trialManager';
+import { recoverCrashedExportSessions } from '../lib/exportHoldService';
 
 
 export default function WebStudio() {
@@ -124,6 +125,30 @@ export default function WebStudio() {
       setTrialClaim(getSavedTrialClaim());
     }
   }, [currentUser?.email, currentUser?.id]);
+
+  // Recover & refund any interrupted export holds if Chrome froze/reloaded/crashed mid-export
+  useEffect(() => {
+    if (!currentUser?.id) return;
+    let cancelled = false;
+    recoverCrashedExportSessions(currentUser.id).then((res) => {
+      if (cancelled || !res || res.totalRefunded <= 0) return;
+      setCurrentUser((prev) => {
+        if (!prev) return prev;
+        const nextBal = typeof res.newBalance === 'number'
+          ? res.newBalance
+          : Math.round(((prev.balance || 0) + res.totalRefunded) * 100) / 100;
+        const nextUser = { ...prev, balance: nextBal };
+        try { localStorage.setItem('fivenest_active_user', JSON.stringify(nextUser)); } catch {}
+        return nextUser;
+      });
+      setAutoRefundNotice(
+        `Previous export stopped before 100% completion. ₹${res.totalRefunded.toFixed(2)} has been automatically refunded to your wallet.`
+      );
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUser?.id]);
 
   useEffect(() => {
     const handleSubUpdate = (e: any) => {
@@ -336,6 +361,7 @@ export default function WebStudio() {
   const totalQty = records.reduce((acc, r) => acc + r.qty, 0);
 
   const [portalImportBanner, setPortalImportBanner] = useState<string | null>(null);
+  const [autoRefundNotice, setAutoRefundNotice] = useState<string | null>(null);
 
   // Import Manufacturing Order prefill when opened via JobSheetModal -> "Open in Studio"
   useEffect(() => {
@@ -864,6 +890,31 @@ export default function WebStudio() {
         </header>
 
         <section className="content-body" style={activeTab === 'designer' ? { padding: 0, height: 'calc(100vh - 53px)', overflow: 'hidden' } : undefined}>
+          {autoRefundNotice && (
+            <div style={{
+              margin: activeTab === 'designer' ? '8px 12px' : '0 0 12px 0',
+              padding: '10px 14px',
+              borderRadius: '10px',
+              background: '#ECFDF5',
+              border: '1px solid #6EE7B7',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '10px',
+              fontSize: '12px',
+              fontWeight: 700,
+              color: '#065F46'
+            }}>
+              <span>✅ {autoRefundNotice}</span>
+              <button
+                type="button"
+                onClick={() => setAutoRefundNotice(null)}
+                style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#065F46', fontWeight: 900, fontSize: '14px' }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
           {portalImportBanner && activeTab !== 'designer' && (
             <div style={{
               margin: '0 0 12px 0',
