@@ -2,6 +2,11 @@ import express from "express";
 import { supabaseAdmin } from "../config/supabase.js";
 import mongoose from "mongoose";
 import { requireAuth } from '../middleware/auth.js';
+import {
+  upsertPluginLog,
+  offloadPresetArtworkToStorage,
+  resolvePresetStorageUrls,
+} from "../services/supabaseLogHelper.js";
 
 const router = express.Router();
 
@@ -79,7 +84,8 @@ router.get("/store", requireAuth, async (req, res) => {
         if (!error && data && data.length > 0 && data[0]?.details) {
           const raw = Array.isArray(data[0].details) ? data[0].details : data[0].details.presets || [];
           const validPresets = cleanAndFilterPresets(raw);
-          return res.status(200).json({ success: true, source: "supabase", presets: validPresets, maxLimit: MAX_CLOUD_PRESETS, validityDays: PRESET_VALIDITY_DAYS });
+          const resolvedPresets = await resolvePresetStorageUrls(supabaseAdmin, validPresets, userId);
+          return res.status(200).json({ success: true, source: "supabase", presets: resolvedPresets, maxLimit: MAX_CLOUD_PRESETS, validityDays: PRESET_VALIDITY_DAYS });
         }
       } catch (sbErr) {
         console.warn("Supabase presets fetch warning:", sbErr.message);
@@ -96,7 +102,8 @@ router.get("/store", requireAuth, async (req, res) => {
         const doc = await MongoDesignPreset.findOne({ $or: query }).sort({ updatedAt: -1 });
         if (doc && doc.presets) {
           const validPresets = cleanAndFilterPresets(doc.presets);
-          return res.status(200).json({ success: true, source: "mongodb", presets: validPresets, maxLimit: MAX_CLOUD_PRESETS, validityDays: PRESET_VALIDITY_DAYS });
+          const resolvedPresets = await resolvePresetStorageUrls(supabaseAdmin, validPresets, userId);
+          return res.status(200).json({ success: true, source: "mongodb", presets: resolvedPresets, maxLimit: MAX_CLOUD_PRESETS, validityDays: PRESET_VALIDITY_DAYS });
         }
       } catch (mErr) {
         console.warn("MongoDB presets fetch skipped:", mErr.message);
@@ -127,25 +134,25 @@ router.post("/store", requireAuth, async (req, res) => {
     return res.status(400).json({ success: false, message: "Authenticated user identity missing." });
   }
 
-  // Filter expired (> 3 days) and enforce max 3 cloud presets
-  const presets = cleanAndFilterPresets(rawPresets);
+  // Filter expired (> 3 days) and enforce max cloud presets
+  const filteredPresets = cleanAndFilterPresets(rawPresets);
 
   try {
+    // Offload base64 artwork (> ~6 KB) to Supabase Storage so Postgres/Mongo store compact references only
+    const presetsForDb = (supabaseAdmin && userId)
+      ? await offloadPresetArtworkToStorage(supabaseAdmin, userId, filteredPresets)
+      : filteredPresets;
+
     let supabaseSuccess = false;
 
-    // 1. Save to Supabase using Admin client
+    // 1. Update single Supabase row in-place & prune old duplicate snapshots
     if (supabaseAdmin && userId) {
-      try {
-        const { error } = await supabaseAdmin.from("plugin_usage_logs").insert({
-          user_id: userId,
-          plugin_type: "design_presets",
-          action: "save_design_presets",
-          details: { presets, updatedAt: new Date().toISOString(), validityDays: PRESET_VALIDITY_DAYS, maxLimit: MAX_CLOUD_PRESETS },
-        });
-        if (!error) supabaseSuccess = true;
-      } catch (sbErr) {
-        console.warn("Supabase admin presets save warning:", sbErr.message);
-      }
+      supabaseSuccess = await upsertPluginLog(supabaseAdmin, {
+        userId,
+        pluginType: "design_presets",
+        action: "save_design_presets",
+        details: { presets: presetsForDb, updatedAt: new Date().toISOString(), validityDays: PRESET_VALIDITY_DAYS, maxLimit: MAX_CLOUD_PRESETS },
+      });
     }
 
     // 2. Save / Upsert to MongoDB
@@ -160,7 +167,7 @@ router.post("/store", requireAuth, async (req, res) => {
           {
             userId: userId || undefined,
             email: email ? email.toLowerCase() : undefined,
-            presets,
+            presets: presetsForDb,
             updatedAt: new Date(),
           },
           { upsert: true, new: true }
@@ -170,10 +177,14 @@ router.post("/store", requireAuth, async (req, res) => {
       }
     }
 
+    const resolvedPresets = (supabaseAdmin && userId)
+      ? await resolvePresetStorageUrls(supabaseAdmin, presetsForDb, userId)
+      : presetsForDb;
+
     return res.status(200).json({
       success: true,
       supabaseSaved: supabaseSuccess,
-      presets,
+      presets: resolvedPresets,
       maxLimit: MAX_CLOUD_PRESETS,
       validityDays: PRESET_VALIDITY_DAYS,
       message: `Design presets successfully synced (Max ${MAX_CLOUD_PRESETS}, 3-day validity).`,

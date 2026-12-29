@@ -933,6 +933,9 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     uniqueUrls.forEach((url) => {
       if (logoImagesRef.current[url]) return; // Already cached
       const img = new Image();
+      if (url.startsWith('http://') || url.startsWith('https://')) {
+        img.crossOrigin = 'anonymous';
+      }
       img.onload = () => {
         logoImagesRef.current[url] = img;
         setPrefTrigger(prev => prev + 1); // Trigger canvas redrawing/re-composition
@@ -1114,6 +1117,9 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
       urls.forEach(url => {
         if (!logoImagesRef.current[url]) {
           const img = new Image();
+          if (url.startsWith('http://') || url.startsWith('https://')) {
+            img.crossOrigin = 'anonymous';
+          }
           img.onload = () => {
             logoImagesRef.current[url] = img;
             setPrefTrigger(prev => prev + 1);
@@ -3149,32 +3155,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
         }
       }
 
-      // --- PHOTOSHOP MOUSE POSITION TRACKER TICKS ---
-      if (cursorPos) {
-        const cursorXPx = rulerOffset + Math.round(cursorPos.x * scale);
-        const cursorYPx = rulerOffset + Math.round(cursorPos.y * scale);
-
-        ctx.save();
-        ctx.strokeStyle = '#00F0FF'; // Photoshop Cyan mouse tracker
-        ctx.lineWidth = 1;
-
-        // Top ruler cursor tracker
-        if (cursorXPx >= rulerOffset && cursorXPx <= rulerOffset + width) {
-          ctx.beginPath();
-          ctx.moveTo(cursorXPx, 0);
-          ctx.lineTo(cursorXPx, rulerOffset);
-          ctx.stroke();
-        }
-
-        // Left ruler cursor tracker
-        if (cursorYPx >= rulerOffset && cursorYPx <= rulerOffset + height) {
-          ctx.beginPath();
-          ctx.moveTo(0, cursorYPx);
-          ctx.lineTo(rulerOffset, cursorYPx);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
+      // Note: Ruler crosshair readout is tracked in the status bar without forcing full bitmap canvas redraws on mousemove
 
       // 3. Custom Guidelines (Non-intrusive hairline cyan lines on artwork, sleek pips on rulers)
       if (showGuidelines) {
@@ -4313,7 +4294,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
     ctx.scale(zoom, zoom);
 
     renderPanelToCanvas(activeTab, ctx, width, height, scale, false);
-  }, [activeTab, dualActivePanel, activePanel, previewName, previewNumber, designConfig, customFonts, metadata, previewSleeveType, prefTrigger, zoom, showGuidelines, lockGuidelines, rulersEnabled, rulerUnit, cursorPos, draggingGuide, editArtworkMode]);
+  }, [activeTab, dualActivePanel, activePanel, previewName, previewNumber, designConfig, customFonts, metadata, previewSleeveType, prefTrigger, zoom, showGuidelines, lockGuidelines, rulersEnabled, rulerUnit, draggingGuide, editArtworkMode]);
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];

@@ -42,6 +42,7 @@ export const DEFAULT_COMPANY: CompanyProfile = {
 };
 
 import { supabase } from './supabaseClient';
+import { fetchWithTimeout } from './fetchWithTimeout';
 
 export const COMPANY_PROFILE_STORAGE_KEY = 'fn_company_profile';
 const BACKEND_BASE = (import.meta.env.VITE_API_URL && import.meta.env.VITE_API_URL.startsWith('http'))
@@ -66,14 +67,14 @@ export async function saveCloudCompanyProfile(profile: CompanyProfile): Promise<
     const token = session?.access_token;
     if (!token) return false;
 
-    const res = await fetch(`${BACKEND_BASE}/api/orders/company-profile`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/orders/company-profile`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${token}`
       },
       body: JSON.stringify({ profile })
-    });
+    }, 12000);
     return res.ok;
   } catch (e) {
     console.warn('Cloud company profile save skipped:', e);
@@ -87,9 +88,9 @@ export async function fetchCloudCompanyProfile(): Promise<CompanyProfile | null>
     const token = session?.access_token;
     if (!token) return null;
 
-    const res = await fetch(`${BACKEND_BASE}/api/orders/company-profile`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/orders/company-profile`, {
       headers: { 'Authorization': `Bearer ${token}` }
-    });
+    }, 12000);
     if (!res.ok) return null;
 
     const json = await res.json();

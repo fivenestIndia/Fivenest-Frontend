@@ -1,4 +1,5 @@
 import { supabase, fetchUserWallet } from './supabaseClient';
+import { fetchWithTimeout } from './fetchWithTimeout';
 
 const BACKEND_BASE =
   import.meta.env.VITE_API_URL && import.meta.env.VITE_API_URL.startsWith('http')
@@ -135,7 +136,7 @@ export async function startVerifiedExportSession(params: {
   if (token) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
-        const res = await fetch(`${BACKEND_BASE}/api/payment/export-session/start`, {
+        const res = await fetchWithTimeout(`${BACKEND_BASE}/api/payment/export-session/start`, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -148,7 +149,7 @@ export async function startVerifiedExportSession(params: {
             mode: hold.mode,
             totalJobs: hold.totalJobs,
           }),
-        });
+        }, 12000);
         if (res.ok) {
           serverRegistered = true;
           break;
@@ -217,7 +218,7 @@ export async function checkpointVerifiedExportSession(
   try {
     const token = await getAccessToken();
     if (!token) return;
-    await fetch(`${BACKEND_BASE}/api/payment/export-session/checkpoint`, {
+    await fetchWithTimeout(`${BACKEND_BASE}/api/payment/export-session/checkpoint`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -227,7 +228,7 @@ export async function checkpointVerifiedExportSession(
         exportSessionId: hold.exportSessionId,
         completedAmount: updatedHold.completedAmount,
       }),
-    });
+    }, 10000);
   } catch {
     // Non-blocking heartbeat/checkpoint
   }
@@ -280,7 +281,7 @@ export async function refundIncompleteExportSession(
 
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const res = await fetch(`${BACKEND_BASE}/api/payment/export-session/refund`, {
+      const res = await fetchWithTimeout(`${BACKEND_BASE}/api/payment/export-session/refund`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -291,7 +292,7 @@ export async function refundIncompleteExportSession(
           completedAmount: finalCompleted,
           reason,
         }),
-      });
+      }, 15000);
       const json = await res.json().catch(() => ({}));
       if (res.ok && json.success) {
         removeLocalHold(hold.exportSessionId);
@@ -379,7 +380,7 @@ export async function recoverCrashedExportSessions(userId?: string | null): Prom
         !activeInFlightSessions.has(h.exportSessionId)
     );
 
-    const res = await fetch(`${BACKEND_BASE}/api/payment/export-session/recover`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/payment/export-session/recover`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -391,7 +392,7 @@ export async function recoverCrashedExportSessions(userId?: string | null): Prom
           completedAmount: d.completedAmount || 0,
         })),
       }),
-    });
+    }, 12000);
 
     if (!res.ok) {
       return { totalRefunded: 0, recoveredRefunds: [] };

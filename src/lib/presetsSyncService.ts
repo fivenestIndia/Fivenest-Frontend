@@ -8,6 +8,7 @@
 
 import { supabase } from './supabaseClient';
 import { getActiveUserContext } from './orderSyncService';
+import { fetchWithTimeout, upsertClientPluginLog } from './fetchWithTimeout';
 import type { ArtDesignConfig } from '../components/studio/defaultDesignConfig';
 import { defaultDesignConfig } from '../components/studio/defaultDesignConfig';
 import type { PlayerRecord, OrderMetadata } from '../components/studio/orderEntry';
@@ -502,43 +503,18 @@ export async function fetchCloudPresets(userEmail?: string | null, userId?: stri
     return [];
   }
 
-  // Strategy 1: Direct Supabase query to plugin_usage_logs (Instant response)
-  if (effectiveUserId) {
-    try {
-      const { data, error } = await supabase
-        .from('plugin_usage_logs')
-        .select('details, created_at')
-        .eq('user_id', effectiveUserId)
-        .eq('plugin_type', 'design_presets')
-        .order('created_at', { ascending: false })
-        .limit(1);
-
-      if (!error && data && data.length > 0 && data[0]?.details) {
-        const raw = data[0].details;
-        const cloudPresets: DesignPresetItem[] = Array.isArray(raw) ? raw : (raw.presets || []);
-        const validPresets = cloudPresets.filter(p => isPresetValid(p)).slice(-MAX_CLOUD_PRESETS);
-        if (validPresets.length > 0) {
-          saveMultipleToIndexedDB(validPresets).catch(() => {});
-          return validPresets;
-        }
-      }
-    } catch (err) {
-      console.warn('Direct Supabase presets fetch warning:', err);
-    }
-  }
-
-  // Strategy 2: Backend API query (serviced by Supabase admin / MongoDB)
+  // Strategy 1: Backend API query (resolves Supabase Storage signed URLs + fetches latest single row)
   try {
     const params = new URLSearchParams();
     if (effectiveUserId) params.set('userId', effectiveUserId);
     if (effectiveEmail) params.set('email', effectiveEmail);
 
     const token = await getAuthToken();
-    const res = await fetch(`${BACKEND_BASE}/api/presets/store?${params.toString()}`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/presets/store?${params.toString()}`, {
       headers: {
         ...(token ? { 'Authorization': `Bearer ${token}` } : {})
       }
-    });
+    }, 12000);
 
     if (res.ok) {
       const json = await res.json();
@@ -554,12 +530,40 @@ export async function fetchCloudPresets(userEmail?: string | null, userId?: stri
     console.warn('Backend presets fetch warning:', err);
   }
 
+  // Strategy 2: Direct Supabase fallback when no unresolved Storage refs are present
+  if (effectiveUserId) {
+    try {
+      const { data, error } = await supabase
+        .from('plugin_usage_logs')
+        .select('details, created_at')
+        .eq('user_id', effectiveUserId)
+        .eq('plugin_type', 'design_presets')
+        .order('created_at', { ascending: false })
+        .limit(1);
+
+      if (!error && data && data.length > 0 && data[0]?.details) {
+        const raw = data[0].details;
+        const serialized = JSON.stringify(raw);
+        if (!serialized.includes('sb-storage://')) {
+          const cloudPresets: DesignPresetItem[] = Array.isArray(raw) ? raw : (raw.presets || []);
+          const validPresets = cloudPresets.filter(p => isPresetValid(p)).slice(-MAX_CLOUD_PRESETS);
+          if (validPresets.length > 0) {
+            saveMultipleToIndexedDB(validPresets).catch(() => {});
+            return validPresets;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('Direct Supabase presets fetch warning:', err);
+    }
+  }
+
   return [];
 }
 
 /**
- * Save custom presets to cloud (Supabase + backend)
- * Enforces maximum 3 presets, auto-expires after 3 days.
+ * Save custom presets to cloud (Supabase Storage for artwork + compact Supabase/MongoDB metadata)
+ * Enforces maximum presets, auto-expires after 3 days.
  */
 export async function savePresetsToCloud(
   presets: DesignPresetItem[], 
@@ -576,10 +580,10 @@ export async function savePresetsToCloud(
 
   let saved = false;
 
-  // Filter only custom valid presets, ensure expiration date (3 days), and cap at MAX 3
+  // Filter only valid non-factory presets, ensure expiration date (3 days), and cap at MAX_CLOUD_PRESETS
   const now = Date.now();
   const customOnly = presets
-    .filter(p => p.category === 'custom' && isPresetValid(p))
+    .filter(p => p.category !== 'factory' && isPresetValid(p))
     .slice(-MAX_CLOUD_PRESETS);
 
   customOnly.forEach(p => {
@@ -589,25 +593,10 @@ export async function savePresetsToCloud(
     }
   });
 
-  // Strategy 1: Direct Supabase insert
-  if (effectiveUserId) {
-    try {
-      const { error } = await supabase.from('plugin_usage_logs').insert({
-        user_id: effectiveUserId,
-        plugin_type: 'design_presets',
-        action: 'save_design_presets',
-        details: { presets: customOnly, updatedAt: new Date().toISOString(), maxLimit: MAX_CLOUD_PRESETS, validityDays: PRESET_VALIDITY_DAYS }
-      });
-      if (!error) saved = true;
-    } catch (err) {
-      console.warn('Direct Supabase presets save error:', err);
-    }
-  }
-
-  // Strategy 2: Backend API save
+  // Strategy 1: Backend API save (offloads artwork base64 binaries to Supabase Storage & updates 1 row)
   try {
     const token = await getAuthToken();
-    const res = await fetch(`${BACKEND_BASE}/api/presets/store`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/presets/store`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -618,13 +607,23 @@ export async function savePresetsToCloud(
         email: effectiveEmail,
         presets: customOnly
       })
-    });
+    }, 25000);
     if (res.ok) {
       const json = await res.json();
       if (json.success) saved = true;
     }
   } catch (err) {
     console.warn('Backend presets save error:', err);
+  }
+
+  // Strategy 2: Direct Supabase fallback (updates single row in-place if backend was unreachable)
+  if (!saved && effectiveUserId) {
+    saved = await upsertClientPluginLog(effectiveUserId, 'design_presets', 'save_design_presets', {
+      presets: customOnly,
+      updatedAt: new Date().toISOString(),
+      maxLimit: MAX_CLOUD_PRESETS,
+      validityDays: PRESET_VALIDITY_DAYS
+    });
   }
 
   return saved;

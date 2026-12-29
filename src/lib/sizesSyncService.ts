@@ -6,6 +6,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { supabase } from './supabaseClient';
+import { fetchWithTimeout, upsertClientPluginLog } from './fetchWithTimeout';
 import { defaultSizes, DEFAULT_SIZE_AGE_MAP, DEFAULT_COLLAR_EXPORT_SIZES, type SizeDatabase, type CollarExportDimensions } from '../components/studio/sizesDb';
 import { getActiveUserContext } from './orderSyncService';
 
@@ -68,11 +69,11 @@ export async function fetchCloudSizesData(): Promise<SizeEditorData | null> {
     if (user.email) params.set('email', user.email);
 
     const token = await getAuthToken();
-    const res = await fetch(`${BACKEND_BASE}/api/sizes/store?${params.toString()}`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/sizes/store?${params.toString()}`, {
       headers: {
         ...(token ? { 'Authorization': `Bearer ${token}` } : {})
       }
-    });
+    }, 12000);
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.sizesData) {
@@ -99,28 +100,15 @@ export async function saveCloudSizesData(data: SizeEditorData): Promise<boolean>
 
   let saved = false;
 
-  // Strategy 1: Direct Supabase insert to plugin_usage_logs
+  // Strategy 1: Update single latest row in-place in Supabase plugin_usage_logs
   if (user.userId) {
-    try {
-      const { error } = await supabase
-        .from('plugin_usage_logs')
-        .insert({
-          user_id: user.userId,
-          plugin_type: 'size_editor_data',
-          action: 'save_factory_sizes',
-          details: data
-        });
-
-      if (!error) saved = true;
-    } catch (err) {
-      console.warn('Direct Supabase sizes save warning:', err);
-    }
+    saved = await upsertClientPluginLog(user.userId, 'size_editor_data', 'save_factory_sizes', data);
   }
 
-  // Strategy 2: Backend sizes API
+  // Strategy 2: Backend sizes API (MongoDB backup + Supabase fallback if client write failed)
   try {
     const token = await getAuthToken();
-    const res = await fetch(`${BACKEND_BASE}/api/sizes/store`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/sizes/store`, {
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
@@ -129,9 +117,10 @@ export async function saveCloudSizesData(data: SizeEditorData): Promise<boolean>
       body: JSON.stringify({
         userId: user.userId,
         email: user.email,
-        sizesData: data
+        sizesData: data,
+        supabaseAlreadySaved: saved
       })
-    });
+    }, 12000);
     if (res.ok) saved = true;
   } catch (err) {
     console.warn('Backend sizes save warning:', err);

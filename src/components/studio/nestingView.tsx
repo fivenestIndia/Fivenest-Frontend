@@ -353,9 +353,10 @@ const loadImage = (url: string): Promise<HTMLImageElement> => {
       img.crossOrigin = 'anonymous';
     }
 
+    const timeoutMs = (url.startsWith('http://') || url.startsWith('https://')) ? 15000 : 3000;
     const timer = setTimeout(() => {
       reject(new Error(`Image load timeout for ${url}`));
-    }, 3000);
+    }, timeoutMs);
 
     img.onload = () => {
       clearTimeout(timer);

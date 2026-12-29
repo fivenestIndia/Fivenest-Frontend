@@ -2,6 +2,7 @@ import express from "express";
 import { supabaseAdmin } from "../config/supabase.js";
 import mongoose from "mongoose";
 import { requireAuth } from '../middleware/auth.js';
+import { upsertPluginLog } from "../services/supabaseLogHelper.js";
 
 const router = express.Router();
 
@@ -76,28 +77,23 @@ router.get("/store", requireAuth, async (req, res) => {
 router.post("/store", requireAuth, async (req, res) => {
   const userId = req.user.id;
   const email = (req.user.email || "").toLowerCase().trim();
-  const { sizesData } = req.body;
+  const { sizesData, supabaseAlreadySaved } = req.body;
 
   if (!sizesData) {
     return res.status(400).json({ success: false, message: "Missing sizesData." });
   }
 
   try {
-    let supabaseSuccess = false;
+    let supabaseSuccess = Boolean(supabaseAlreadySaved);
 
-    // 1. Save to Supabase using Admin client
-    if (supabaseAdmin && userId) {
-      try {
-        const { error } = await supabaseAdmin.from("plugin_usage_logs").insert({
-          user_id: userId,
-          plugin_type: "size_editor_data",
-          action: "save_factory_sizes",
-          details: sizesData,
-        });
-        if (!error) supabaseSuccess = true;
-      } catch (sbErr) {
-        console.warn("Supabase admin sizes save warning:", sbErr);
-      }
+    // 1. Update single Supabase row in-place (skip if client already updated Supabase)
+    if (!supabaseAlreadySaved && supabaseAdmin && userId) {
+      supabaseSuccess = await upsertPluginLog(supabaseAdmin, {
+        userId,
+        pluginType: "size_editor_data",
+        action: "save_factory_sizes",
+        details: sizesData,
+      });
     }
 
     // 2. Save / Upsert to MongoDB (only if connected)

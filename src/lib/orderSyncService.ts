@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { supabase } from './supabaseClient';
+import { fetchWithTimeout, upsertClientPluginLog } from './fetchWithTimeout';
 import type { OrderStore } from '../hooks/useOrderStore';
 
 async function getAuthToken(): Promise<string | null> {
@@ -168,11 +169,11 @@ export async function fetchCloudOrderStore(): Promise<OrderStore | null> {
     if (user.email) params.set('email', user.email);
 
     const token = await getAuthToken();
-    const res = await fetch(`${BACKEND_BASE}/api/orders/store?${params.toString()}`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/orders/store?${params.toString()}`, {
       headers: {
         ...(token ? { 'Authorization': `Bearer ${token}` } : {})
       }
-    });
+    }, 12000);
     if (res.ok) {
       const json = await res.json();
       if (json.success && json.orderStore) {
@@ -201,30 +202,15 @@ export async function saveCloudOrderStore(store: OrderStore): Promise<boolean> {
 
   let saved = false;
 
-  // Strategy 1: Direct Supabase insert to plugin_usage_logs
+  // Strategy 1: Update single latest row in-place in Supabase plugin_usage_logs
   if (user.userId) {
-    try {
-      const { error } = await supabase
-        .from('plugin_usage_logs')
-        .insert({
-          user_id: user.userId,
-          plugin_type: 'order_definitions',
-          action: 'sync_orders',
-          details: store
-        });
-
-      if (!error) {
-        saved = true;
-      }
-    } catch (err) {
-      console.warn('Direct Supabase order save error:', err);
-    }
+    saved = await upsertClientPluginLog(user.userId, 'order_definitions', 'sync_orders', store);
   }
 
-  // Strategy 2: Backend order store API (ensures persistence via service_role admin and fallback)
+  // Strategy 2: Backend order store API (MongoDB backup + Supabase fallback if client write failed)
   try {
     const token = await getAuthToken();
-    const res = await fetch(`${BACKEND_BASE}/api/orders/store`, {
+    const res = await fetchWithTimeout(`${BACKEND_BASE}/api/orders/store`, {
       method: 'POST',
       headers: { 
         'Content-Type': 'application/json',
@@ -233,9 +219,10 @@ export async function saveCloudOrderStore(store: OrderStore): Promise<boolean> {
       body: JSON.stringify({
         userId: user.userId,
         email: user.email,
-        orderStore: store
+        orderStore: store,
+        supabaseAlreadySaved: saved
       })
-    });
+    }, 12000);
     if (res.ok) {
       saved = true;
     }
