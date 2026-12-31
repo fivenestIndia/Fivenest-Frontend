@@ -30,6 +30,8 @@ import {
   refundIncompleteExportSession,
   recoverCrashedExportSessions,
 } from '../lib/exportHoldService';
+import { mergeSizesData, type SizeEditorData } from '../lib/sizesSyncService';
+import { defaultSizes, DEFAULT_SIZE_AGE_MAP, DEFAULT_COLLAR_EXPORT_SIZES } from '../components/studio/sizesDb';
 
 function makeEmptyStore(): OrderStore {
   return {
@@ -410,5 +412,42 @@ describe('Verified Export Hold & Automatic Incomplete-Export Refund', () => {
     expect(rec.newBalance).toBe(100);
     expect(JSON.parse(localStorage.getItem('fivenest_active_user')!).balance).toBe(100);
     expect(localStorage.getItem('fn_pending_export_holds_v1')).toBeNull();
+  });
+});
+
+describe('Size Grading Preset Persistence & Merge', () => {
+  it('preserves newly saved local presets when an older cloud snapshot arrives and respects explicit deletions', () => {
+    const oldCloud: SizeEditorData = {
+      sizeDB: defaultSizes,
+      savedPresets: { OldFit: defaultSizes },
+      activePreset: 'Default Size',
+      ageMap: DEFAULT_SIZE_AGE_MAP,
+      collarSizes: DEFAULT_COLLAR_EXPORT_SIZES,
+      updatedAt: '2026-12-30T10:00:00.000Z',
+    };
+
+    const newerLocal: Partial<SizeEditorData> = {
+      sizeDB: defaultSizes,
+      savedPresets: { OldFit: defaultSizes, FootballSlim: defaultSizes },
+      activePreset: 'FootballSlim',
+      ageMap: DEFAULT_SIZE_AGE_MAP,
+      collarSizes: DEFAULT_COLLAR_EXPORT_SIZES,
+      updatedAt: '2026-12-31T10:00:00.000Z',
+    };
+
+    const merged = mergeSizesData(newerLocal, oldCloud)!;
+    expect(Object.keys(merged.savedPresets)).toContain('FootballSlim');
+    expect(Object.keys(merged.savedPresets)).toContain('OldFit');
+    expect(merged.activePreset).toBe('FootballSlim');
+
+    // Explicit deletion newer than cloud timestamp stays deleted
+    const afterDelete: Partial<SizeEditorData> = {
+      ...newerLocal,
+      savedPresets: { FootballSlim: defaultSizes },
+      deletedPresets: { OldFit: '2026-12-31T10:05:00.000Z' },
+      updatedAt: '2026-12-31T10:05:00.000Z',
+    };
+    const mergedAfterDelete = mergeSizesData(afterDelete, oldCloud)!;
+    expect(Object.keys(mergedAfterDelete.savedPresets)).toEqual(['FootballSlim']);
   });
 });

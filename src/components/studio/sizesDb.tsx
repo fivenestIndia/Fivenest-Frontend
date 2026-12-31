@@ -1,6 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Save, RotateCcw, Trash2, CheckCircle2, Bookmark, Grid, Lock, Unlock, Cloud } from 'lucide-react';
-import { fetchCloudSizesData, queueCloudSizesSave } from '../../lib/sizesSyncService';
+import {
+  fetchCloudSizesData,
+  queueCloudSizesSave,
+  flushCloudSizesSave,
+  stampLocalSizesUpdatedAt,
+  recordLocalDeletedSizePreset,
+  clearLocalDeletedSizePreset,
+  type SizeEditorData,
+} from '../../lib/sizesSyncService';
 
 export interface Dimension {
   w: number;
@@ -137,6 +145,7 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
   const [saveMessage, setSaveMessage] = useState<string>("");
   const [presetName, setPresetName] = useState<string>('');
   const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
+  const hasLocalEditRef = useRef<boolean>(false);
   
   const [ageMap, setAgeMap] = useState<Record<string, string>>(() => {
     try {
@@ -220,21 +229,38 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
   };
 
   // Helper to persist Size Editor Data to Supabase database
+  const buildCloudPayload = (
+    newSizeDB: SizeDatabase,
+    newPresets?: Record<string, SizeDatabase>,
+    newActivePreset?: string,
+    newAgeMap?: Record<string, string>,
+    deletedPresets?: Record<string, string>
+  ): SizeEditorData => ({
+    sizeDB: newSizeDB,
+    savedPresets: newPresets !== undefined ? newPresets : savedPresets,
+    activePreset: newActivePreset !== undefined ? newActivePreset : activePreset,
+    ageMap: newAgeMap !== undefined ? newAgeMap : ageMap,
+    collarSizes: getCollarExportSizes(),
+    centerMarks,
+    sizeWatermarks,
+    updatedAt: stampLocalSizesUpdatedAt(),
+    ...(deletedPresets ? { deletedPresets } : {}),
+  });
+
   const triggerCloudSync = (
     newSizeDB: SizeDatabase,
     newPresets?: Record<string, SizeDatabase>,
     newActivePreset?: string,
-    newAgeMap?: Record<string, string>
+    newAgeMap?: Record<string, string>,
+    immediate = false,
+    deletedPresets?: Record<string, string>
   ) => {
-    queueCloudSizesSave({
-      sizeDB: newSizeDB,
-      savedPresets: newPresets !== undefined ? newPresets : savedPresets,
-      activePreset: newActivePreset !== undefined ? newActivePreset : activePreset,
-      ageMap: newAgeMap !== undefined ? newAgeMap : ageMap,
-      collarSizes: getCollarExportSizes(),
-      centerMarks,
-      sizeWatermarks
-    });
+    const payload = buildCloudPayload(newSizeDB, newPresets, newActivePreset, newAgeMap, deletedPresets);
+    if (immediate) {
+      return flushCloudSizesSave(payload);
+    }
+    queueCloudSizesSave(payload);
+    return Promise.resolve(true);
   };
 
   // Load active size database from localStorage on mount & synchronize with Supabase
@@ -251,23 +277,28 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
       }
     }
 
-    // Pull calibrated factory sizing from Supabase database
+    // Pull calibrated factory sizing from Supabase database & merge safely
     async function loadCloud() {
       try {
         const cloudData = await fetchCloudSizesData();
         if (cloudData && isMounted) {
-          if (cloudData.sizeDB) {
-            setSizeDB(cloudData.sizeDB);
-            if (onDatabaseChange) onDatabaseChange(cloudData.sizeDB);
-          }
           if (cloudData.savedPresets) {
-            setSavedPresets(cloudData.savedPresets);
+            setSavedPresets((prev) => ({
+              ...cloudData.savedPresets,
+              ...(hasLocalEditRef.current ? prev : {}),
+            }));
           }
-          if (cloudData.activePreset) {
-            setActivePreset(cloudData.activePreset);
-          }
-          if (cloudData.ageMap) {
-            setAgeMap(cloudData.ageMap);
+          if (!hasLocalEditRef.current) {
+            if (cloudData.sizeDB) {
+              setSizeDB(cloudData.sizeDB);
+              if (onDatabaseChange) onDatabaseChange(cloudData.sizeDB);
+            }
+            if (cloudData.activePreset) {
+              setActivePreset(cloudData.activePreset);
+            }
+            if (cloudData.ageMap) {
+              setAgeMap(cloudData.ageMap);
+            }
           }
         }
       } catch (err) {
@@ -288,6 +319,7 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
     dim: 'w' | 'h',
     val: number
   ) => {
+    hasLocalEditRef.current = true;
     setSizeDB(prev => {
       const currentConf = prev[size] || defaultSizes[size] || {
         front: { w: 0, h: 0 },
@@ -308,10 +340,20 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
           }
         }
       };
-      localStorage.setItem('teedex_size_database', JSON.stringify(updated));
-      localStorage.setItem('fivenest_size_db', JSON.stringify(updated));
+      try {
+        localStorage.setItem('teedex_size_database', JSON.stringify(updated));
+        localStorage.setItem('fivenest_size_db', JSON.stringify(updated));
+      } catch {}
+
+      let nextPresets = savedPresets;
+      if (activePreset && activePreset !== 'Default Size' && savedPresets[activePreset]) {
+        nextPresets = { ...savedPresets, [activePreset]: JSON.parse(JSON.stringify(updated)) };
+        setSavedPresets(nextPresets);
+        try { localStorage.setItem('fivenest_size_presets', JSON.stringify(nextPresets)); } catch {}
+      }
+
       if (onDatabaseChange) onDatabaseChange(updated);
-      triggerCloudSync(updated);
+      triggerCloudSync(updated, nextPresets);
       return updated;
     });
   };
@@ -319,26 +361,29 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
   // Load a preset
   const handleLoadPreset = (name: string) => {
     if (!name) return;
+    hasLocalEditRef.current = true;
     let targetDb: SizeDatabase | null = null;
     if (name === "Default Size" || BUILT_IN_PRESETS[name]) {
-      targetDb = defaultSizes;
+      targetDb = JSON.parse(JSON.stringify(defaultSizes));
     } else if (savedPresets[name]) {
-      targetDb = savedPresets[name];
+      targetDb = JSON.parse(JSON.stringify(savedPresets[name]));
     }
     if (!targetDb) return;
 
     setActivePreset(name);
-    localStorage.setItem('fivenest_active_size_preset', name);
     setSizeDB(targetDb);
-    localStorage.setItem('teedex_size_database', JSON.stringify(targetDb));
-    localStorage.setItem('fivenest_size_db', JSON.stringify(targetDb));
+    try {
+      localStorage.setItem('fivenest_active_size_preset', name);
+      localStorage.setItem('teedex_size_database', JSON.stringify(targetDb));
+      localStorage.setItem('fivenest_size_db', JSON.stringify(targetDb));
+    } catch {}
     if (onDatabaseChange) onDatabaseChange(targetDb);
-    triggerCloudSync(targetDb, savedPresets, name);
+    triggerCloudSync(targetDb, savedPresets, name, ageMap, true);
     setSaveMessage(`Loaded preset "${name}" into all 22 sizes!`);
     setTimeout(() => setSaveMessage(""), 3500);
   };
 
-  // Save current sizing as a new preset
+  // Save current sizing as a new preset (deep-cloned + flushed immediately to localStorage & cloud)
   const handleSavePreset = () => {
     const trimmed = presetName.trim();
     if (!trimmed) {
@@ -349,19 +394,29 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
       alert("Cannot overwrite 'Default Size'. Please choose a unique name for your preset.");
       return;
     }
-    localStorage.setItem('teedex_size_database', JSON.stringify(sizeDB));
-    localStorage.setItem('fivenest_size_db', JSON.stringify(sizeDB));
-    if (onDatabaseChange) onDatabaseChange(sizeDB);
 
-    const updatedPresets = { ...savedPresets, [trimmed]: sizeDB };
+    hasLocalEditRef.current = true;
+    const clonedSizeDb: SizeDatabase = JSON.parse(JSON.stringify(sizeDB));
+    const updatedPresets: Record<string, SizeDatabase> = { ...savedPresets, [trimmed]: clonedSizeDb };
+
+    try {
+      localStorage.setItem('teedex_size_database', JSON.stringify(clonedSizeDb));
+      localStorage.setItem('fivenest_size_db', JSON.stringify(clonedSizeDb));
+      localStorage.setItem('fivenest_size_presets', JSON.stringify(updatedPresets));
+      localStorage.setItem('fivenest_active_size_preset', trimmed);
+    } catch (e) {
+      console.error('Failed to write preset to localStorage:', e);
+    }
+
+    const deletedMap = clearLocalDeletedSizePreset(trimmed);
     setSavedPresets(updatedPresets);
-    localStorage.setItem('fivenest_size_presets', JSON.stringify(updatedPresets));
     setActivePreset(trimmed);
-    localStorage.setItem('fivenest_active_size_preset', trimmed);
-    triggerCloudSync(sizeDB, updatedPresets, trimmed);
+    if (onDatabaseChange) onDatabaseChange(clonedSizeDb);
     setPresetName('');
     setSaveMessage(`Preset "${trimmed}" saved and added to Sizing Presets Manager!`);
     setTimeout(() => setSaveMessage(""), 3500);
+
+    triggerCloudSync(clonedSizeDb, updatedPresets, trimmed, ageMap, true, deletedMap).catch(() => {});
   };
 
   // Delete a custom preset
@@ -376,17 +431,21 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
       return;
     }
     if (window.confirm(`Are you sure you want to delete preset "${name}"?`)) {
+      hasLocalEditRef.current = true;
       const updated = { ...savedPresets };
       delete updated[name];
+      const deletedMap = recordLocalDeletedSizePreset(name);
       setSavedPresets(updated);
-      localStorage.setItem('fivenest_size_presets', JSON.stringify(updated));
       setActivePreset('Default Size');
-      localStorage.setItem('fivenest_active_size_preset', 'Default Size');
       setSizeDB(defaultSizes);
-      localStorage.setItem('teedex_size_database', JSON.stringify(defaultSizes));
-      localStorage.setItem('fivenest_size_db', JSON.stringify(defaultSizes));
+      try {
+        localStorage.setItem('fivenest_size_presets', JSON.stringify(updated));
+        localStorage.setItem('fivenest_active_size_preset', 'Default Size');
+        localStorage.setItem('teedex_size_database', JSON.stringify(defaultSizes));
+        localStorage.setItem('fivenest_size_db', JSON.stringify(defaultSizes));
+      } catch {}
       if (onDatabaseChange) onDatabaseChange(defaultSizes);
-      triggerCloudSync(defaultSizes, updated, 'Default Size');
+      triggerCloudSync(defaultSizes, updated, 'Default Size', ageMap, true, deletedMap).catch(() => {});
       setSaveMessage(`Preset "${name}" deleted. Reverted to Default Size.`);
       setTimeout(() => setSaveMessage(""), 3500);
     }

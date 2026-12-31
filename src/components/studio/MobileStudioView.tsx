@@ -18,7 +18,12 @@ import { defaultSizes, DEFAULT_SIZE_AGE_MAP, getCollarExportSizes, type SizeData
 import type { NestingViewHandle } from './nestingView';
 import { classifyZipPanelFile } from './zipHelper';
 import { initiateRazorpayRecharge } from '../../lib/razorpayService';
-import { queueCloudSizesSave } from '../../lib/sizesSyncService';
+import {
+  queueCloudSizesSave,
+  flushCloudSizesSave,
+  clearLocalDeletedSizePreset,
+  recordLocalDeletedSizePreset,
+} from '../../lib/sizesSyncService';
 import { getLocalPresets, savePresetToIndexedDB, deletePresetFromIndexedDB, MAX_CLOUD_PRESETS, isPresetValid, formatTimeRemaining } from '../../lib/presetsSyncService';
 
 const FONT_OPTIONS = [
@@ -171,21 +176,26 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
       alert("Cannot overwrite 'Default Size'. Please choose a custom name.");
       return;
     }
-    const updatedPresets = { ...savedSizePresets, [trimmed]: localSizeDB };
+    const clonedSizeDb = JSON.parse(JSON.stringify(localSizeDB));
+    const updatedPresets = { ...savedSizePresets, [trimmed]: clonedSizeDb };
+    const deletedPresets = clearLocalDeletedSizePreset(trimmed);
     setSavedSizePresets(updatedPresets);
-    localStorage.setItem('fivenest_size_presets', JSON.stringify(updatedPresets));
     setActiveSizePreset(trimmed);
-    localStorage.setItem('fivenest_active_size_preset', trimmed);
-    localStorage.setItem('teedex_size_database', JSON.stringify(localSizeDB));
-    localStorage.setItem('fivenest_size_db', JSON.stringify(localSizeDB));
-    if (onSizeDBChange) onSizeDBChange(localSizeDB);
-    queueCloudSizesSave({
-      sizeDB: localSizeDB,
+    try {
+      localStorage.setItem('fivenest_size_presets', JSON.stringify(updatedPresets));
+      localStorage.setItem('fivenest_active_size_preset', trimmed);
+      localStorage.setItem('teedex_size_database', JSON.stringify(clonedSizeDb));
+      localStorage.setItem('fivenest_size_db', JSON.stringify(clonedSizeDb));
+    } catch {}
+    if (onSizeDBChange) onSizeDBChange(clonedSizeDb);
+    flushCloudSizesSave({
+      sizeDB: clonedSizeDb,
       savedPresets: updatedPresets,
       activePreset: trimmed,
       ageMap: DEFAULT_SIZE_AGE_MAP,
       collarSizes: getCollarExportSizes(),
-    });
+      deletedPresets,
+    }).catch(() => {});
     setNewSizePresetName('');
     setSizePresetFeedback(`Preset "${trimmed}" saved successfully!`);
     setTimeout(() => setSizePresetFeedback(null), 3500);
@@ -197,46 +207,53 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
     if (window.confirm(`Delete preset "${presetToDelete}"?`)) {
       const updated = { ...savedSizePresets };
       delete updated[presetToDelete];
+      const deletedPresets = recordLocalDeletedSizePreset(presetToDelete);
       setSavedSizePresets(updated);
-      localStorage.setItem('fivenest_size_presets', JSON.stringify(updated));
+      try { localStorage.setItem('fivenest_size_presets', JSON.stringify(updated)); } catch {}
       if (activeSizePreset === presetToDelete) {
         setActiveSizePreset('Default Size');
-        localStorage.setItem('fivenest_active_size_preset', 'Default Size');
         setLocalSizeDB(defaultSizes);
-        localStorage.setItem('teedex_size_database', JSON.stringify(defaultSizes));
-        localStorage.setItem('fivenest_size_db', JSON.stringify(defaultSizes));
+        try {
+          localStorage.setItem('fivenest_active_size_preset', 'Default Size');
+          localStorage.setItem('teedex_size_database', JSON.stringify(defaultSizes));
+          localStorage.setItem('fivenest_size_db', JSON.stringify(defaultSizes));
+        } catch {}
         if (onSizeDBChange) onSizeDBChange(defaultSizes);
       }
-      queueCloudSizesSave({
+      flushCloudSizesSave({
         sizeDB: defaultSizes,
         savedPresets: updated,
         activePreset: 'Default Size',
         ageMap: DEFAULT_SIZE_AGE_MAP,
         collarSizes: getCollarExportSizes(),
-      });
+        deletedPresets,
+      }).catch(() => {});
       setSizePresetFeedback(`Preset "${presetToDelete}" deleted.`);
       setTimeout(() => setSizePresetFeedback(null), 3000);
     }
   };
 
   const handleSaveSizes = () => {
-    localStorage.setItem('teedex_size_database', JSON.stringify(localSizeDB));
-    localStorage.setItem('fivenest_size_db', JSON.stringify(localSizeDB));
+    const clonedSizeDb = JSON.parse(JSON.stringify(localSizeDB));
+    try {
+      localStorage.setItem('teedex_size_database', JSON.stringify(clonedSizeDb));
+      localStorage.setItem('fivenest_size_db', JSON.stringify(clonedSizeDb));
+    } catch {}
     // Also if a custom preset is active, update it
     let updatedPresets = savedSizePresets;
     if (activeSizePreset !== 'Default Size' && savedSizePresets[activeSizePreset]) {
-      updatedPresets = { ...savedSizePresets, [activeSizePreset]: localSizeDB };
+      updatedPresets = { ...savedSizePresets, [activeSizePreset]: clonedSizeDb };
       setSavedSizePresets(updatedPresets);
-      localStorage.setItem('fivenest_size_presets', JSON.stringify(updatedPresets));
+      try { localStorage.setItem('fivenest_size_presets', JSON.stringify(updatedPresets)); } catch {}
     }
-    if (onSizeDBChange) onSizeDBChange(localSizeDB);
-    queueCloudSizesSave({
-      sizeDB: localSizeDB,
+    if (onSizeDBChange) onSizeDBChange(clonedSizeDb);
+    flushCloudSizesSave({
+      sizeDB: clonedSizeDb,
       savedPresets: updatedPresets,
       activePreset: activeSizePreset,
       ageMap: DEFAULT_SIZE_AGE_MAP,
       collarSizes: getCollarExportSizes(),
-    });
+    }).catch(() => {});
     confetti({ particleCount: 35, spread: 45 });
     setShowSizeModal(false);
   };
