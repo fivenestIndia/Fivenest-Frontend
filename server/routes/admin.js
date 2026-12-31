@@ -412,4 +412,23 @@ router.get("/audit-logs", requireOwner, async (req, res) => {
   }
 });
 
+/**
+ * @route POST /api/admin/cleanup-storage
+ * @desc Force retention cleanup on expired presets, settled holds & old export logs
+ */
+router.post("/cleanup-storage", requireOwner, async (_req, res) => {
+  try {
+    const { supabaseAdmin } = await import("../config/supabase.js");
+    if (!supabaseAdmin) {
+      return res.status(500).json({ error: "Supabase Admin client not configured." });
+    }
+    const { runAutomaticRetentionCleanup } = await import("../services/supabaseLogHelper.js");
+    const summary = await runAutomaticRetentionCleanup(supabaseAdmin, true);
+    return res.status(200).json({ success: true, summary });
+  } catch (error) {
+    console.error("Admin storage cleanup error:", error);
+    return res.status(500).json({ error: error.message || "Cleanup failed." });
+  }
+});
+
 export default router;

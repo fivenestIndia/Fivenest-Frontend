@@ -6,6 +6,7 @@ import { fileURLToPath } from "url";
 import TrialClaim from "../models/TrialClaim.js";
 import { requireAuth, requireOwner, OWNER_EMAIL, logAdminAudit } from "../middleware/auth.js";
 import { supabaseAdmin } from "../config/supabase.js";
+import { upsertPluginLog } from "../services/supabaseLogHelper.js";
 
 const router = express.Router();
 
@@ -52,12 +53,21 @@ function persistLocalClaims() {
   }
 }
 
-// Sync claim to Supabase plugin_usage_logs
+// Sync claim to Supabase plugin_usage_logs (update in-place to avoid duplicate rows)
 async function syncClaimToSupabase(claim) {
   if (!supabaseAdmin) return;
   try {
+    if (claim.userId) {
+      await upsertPluginLog(supabaseAdmin, {
+        userId: claim.userId,
+        pluginType: "trial_claim",
+        action: claim.stage || "pending_review",
+        details: claim,
+      });
+      return;
+    }
     await supabaseAdmin.from("plugin_usage_logs").insert({
-      user_id: claim.userId || null,
+      user_id: null,
       plugin_type: "trial_claim",
       action: claim.stage || "pending_review",
       details: claim,

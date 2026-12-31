@@ -6,6 +6,11 @@ const SIGNED_URL_EXPIRY_SEC = 60 * 60 * 24 * 7; // 7 days (exceeds 3-day preset 
 const MIN_OFFLOAD_BASE64_CHARS = 8192; // Only offload images > ~6 KB
 
 let bucketChecked = false;
+let lastRetentionRunMs = 0;
+const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000; // Run auto-cleanup at most once every 6 hours
+const PRESET_TTL_DAYS = 4; // 3-day validity + 1-day buffer
+const EXPORT_HOLD_TTL_DAYS = 7;
+const EXPORT_TRACKER_TTL_DAYS = 30;
 
 async function ensureArtworkBucket(supabaseAdmin) {
   if (!supabaseAdmin || bucketChecked) return Boolean(supabaseAdmin);
@@ -39,30 +44,33 @@ export async function upsertPluginLog(supabaseAdmin, { userId, pluginType, actio
   try {
     const { data: existingRows, error: selErr } = await supabaseAdmin
       .from("plugin_usage_logs")
-      .select("id")
+      .select("id, created_at")
       .eq("user_id", userId)
       .eq("plugin_type", pluginType)
       .order("created_at", { ascending: false })
-      .limit(50);
+      .limit(5);
 
     if (!selErr && Array.isArray(existingRows) && existingRows.length > 0) {
       const keepId = existingRows[0].id;
+      const nowIso = new Date().toISOString();
       const { error: updErr } = await supabaseAdmin
         .from("plugin_usage_logs")
         .update({
           action,
           details,
-          created_at: new Date().toISOString(),
+          created_at: nowIso,
         })
         .eq("id", keepId);
 
-      // Prune legacy duplicate rows asynchronously
-      if (existingRows.length > 1) {
-        const staleIds = existingRows.slice(1).map((r) => r.id).filter(Boolean);
-        if (staleIds.length > 0) {
-          supabaseAdmin.from("plugin_usage_logs").delete().in("id", staleIds).then(() => {}).catch(() => {});
-        }
-      }
+      // Prune ALL older duplicate rows for this (user_id, plugin_type) asynchronously
+      supabaseAdmin
+        .from("plugin_usage_logs")
+        .delete()
+        .eq("user_id", userId)
+        .eq("plugin_type", pluginType)
+        .neq("id", keepId)
+        .then(() => {})
+        .catch(() => {});
 
       if (!updErr) return true;
     }
@@ -79,6 +87,87 @@ export async function upsertPluginLog(supabaseAdmin, { userId, pluginType, actio
     console.warn(`upsertPluginLog warning (${pluginType}):`, err?.message || err);
     return false;
   }
+}
+
+/**
+ * Automatic TTL retention cleanup so plugin_usage_logs and preset-artwork bucket
+ * never grow unbounded over time. Safe to call frequently (throttled to once per 6h).
+ */
+export async function runAutomaticRetentionCleanup(supabaseAdmin, force = false) {
+  if (!supabaseAdmin) return { skipped: true };
+  const now = Date.now();
+  if (!force && now - lastRetentionRunMs < RETENTION_INTERVAL_MS) {
+    return { skipped: true };
+  }
+  lastRetentionRunMs = now;
+
+  const summary = {
+    expiredPresetsDeleted: false,
+    oldHoldsDeleted: false,
+    oldTrackerDeleted: false,
+    expiredStorageFilesDeleted: 0,
+  };
+
+  try {
+    const presetCutoff = new Date(now - PRESET_TTL_DAYS * 86400_000).toISOString();
+    const holdCutoff = new Date(now - EXPORT_HOLD_TTL_DAYS * 86400_000).toISOString();
+    const trackerCutoff = new Date(now - EXPORT_TRACKER_TTL_DAYS * 86400_000).toISOString();
+
+    // 1. Delete expired design_presets (> 4 days)
+    const { error: pErr } = await supabaseAdmin
+      .from("plugin_usage_logs")
+      .delete()
+      .eq("plugin_type", "design_presets")
+      .lt("created_at", presetCutoff);
+    if (!pErr) summary.expiredPresetsDeleted = true;
+
+    // 2. Delete settled export_hold rows (> 7 days; financial ledger stays in credit_transactions)
+    const { error: hErr } = await supabaseAdmin
+      .from("plugin_usage_logs")
+      .delete()
+      .eq("plugin_type", "export_hold")
+      .in("action", ["completed", "refunded"])
+      .lt("created_at", holdCutoff);
+    if (!hErr) summary.oldHoldsDeleted = true;
+
+    // 3. Delete old export_tracker telemetry (> 30 days)
+    const { error: tErr } = await supabaseAdmin
+      .from("plugin_usage_logs")
+      .delete()
+      .eq("plugin_type", "export_tracker")
+      .lt("created_at", trackerCutoff);
+    if (!tErr) summary.oldTrackerDeleted = true;
+
+    // 4. Clean up expired artwork files inside preset-artwork Storage bucket (> 4 days old)
+    const bucketReady = await ensureArtworkBucket(supabaseAdmin);
+    if (bucketReady) {
+      const { data: folders } = await supabaseAdmin.storage.from(PRESET_ARTWORK_BUCKET).list("", { limit: 100 });
+      const stalePaths = [];
+      for (const entry of folders || []) {
+        if (!entry?.name) continue;
+        // User folders contain hashed artwork files
+        const { data: files } = await supabaseAdmin.storage
+          .from(PRESET_ARTWORK_BUCKET)
+          .list(entry.name, { limit: 100 });
+        for (const f of files || []) {
+          const ts = Date.parse(f?.created_at || f?.updated_at || "");
+          if (ts && now - ts > PRESET_TTL_DAYS * 86400_000) {
+            stalePaths.push(`${entry.name}/${f.name}`);
+          }
+        }
+      }
+      if (stalePaths.length > 0) {
+        const { error: remErr } = await supabaseAdmin.storage
+          .from(PRESET_ARTWORK_BUCKET)
+          .remove(stalePaths.slice(0, 200));
+        if (!remErr) summary.expiredStorageFilesDeleted = Math.min(stalePaths.length, 200);
+      }
+    }
+  } catch (err) {
+    console.warn("Automatic retention cleanup warning:", err?.message || err);
+  }
+
+  return summary;
 }
 
 function normalizeSignedStorageUrl(val) {

@@ -6,6 +6,7 @@ import {
   upsertPluginLog,
   offloadPresetArtworkToStorage,
   resolvePresetStorageUrls,
+  runAutomaticRetentionCleanup,
 } from "../services/supabaseLogHelper.js";
 
 const router = express.Router();
@@ -153,6 +154,8 @@ router.post("/store", requireAuth, async (req, res) => {
         action: "save_design_presets",
         details: { presets: presetsForDb, updatedAt: new Date().toISOString(), validityDays: PRESET_VALIDITY_DAYS, maxLimit: MAX_CLOUD_PRESETS },
       });
+      // Non-blocking TTL cleanup (runs at most once every 6 hours)
+      runAutomaticRetentionCleanup(supabaseAdmin).catch(() => {});
     }
 
     // 2. Save / Upsert to MongoDB
