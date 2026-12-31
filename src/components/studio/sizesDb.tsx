@@ -7,6 +7,7 @@ import {
   stampLocalSizesUpdatedAt,
   recordLocalDeletedSizePreset,
   clearLocalDeletedSizePreset,
+  getLocalSizesDataSnapshot,
   type SizeEditorData,
 } from '../../lib/sizesSyncService';
 
@@ -136,56 +137,44 @@ export const saveCollarExportSizes = (sizes: CollarExportDimensions) => {
 };
 
 interface SizesDbProps {
+  userId?: string | null;
   onDatabaseChange?: (db: SizeDatabase) => void;
 }
 
-export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
-  const [sizeDB, setSizeDB] = useState<SizeDatabase>(defaultSizes);
+export const SizesDb: React.FC<SizesDbProps> = ({ userId, onDatabaseChange }) => {
+  const initialLocalSnap = getLocalSizesDataSnapshot(userId);
+  const initialActivePreset = (() => {
+    const saved = initialLocalSnap?.activePreset;
+    const presets = initialLocalSnap?.savedPresets || {};
+    if (saved && saved !== 'Standard Factory Sizing' && (saved === 'Default Size' || presets[saved])) {
+      return saved;
+    }
+    return 'Default Size';
+  })();
+  const initialSizeDB: SizeDatabase =
+    initialLocalSnap?.sizeDB ||
+    (initialActivePreset !== 'Default Size' && initialLocalSnap?.savedPresets?.[initialActivePreset]) ||
+    defaultSizes;
+
+  const [sizeDB, setSizeDB] = useState<SizeDatabase>(initialSizeDB);
   const [selectedSize, setSelectedSize] = useState<string>("40");
   const [saveMessage, setSaveMessage] = useState<string>("");
   const [presetName, setPresetName] = useState<string>('');
   const [isUnlocked, setIsUnlocked] = useState<boolean>(false);
   const hasLocalEditRef = useRef<boolean>(false);
   
-  const [ageMap, setAgeMap] = useState<Record<string, string>>(() => {
-    try {
-      const saved = localStorage.getItem('fivenest_size_age_map');
-      return saved ? JSON.parse(saved) : DEFAULT_SIZE_AGE_MAP;
-    } catch {
-      return DEFAULT_SIZE_AGE_MAP;
-    }
-  });
+  const [ageMap, setAgeMap] = useState<Record<string, string>>(() => (
+    initialLocalSnap?.ageMap || DEFAULT_SIZE_AGE_MAP
+  ));
 
-  const handleUpdateAge = (size: string, val: string) => {
-    setAgeMap(prev => {
-      const next = { ...prev, [size]: val };
-      localStorage.setItem('fivenest_size_age_map', JSON.stringify(next));
-      return next;
-    });
-  };
+  const [savedPresets, setSavedPresets] = useState<Record<string, SizeDatabase>>(() => (
+    initialLocalSnap?.savedPresets || {}
+  ));
 
-  const [savedPresets, setSavedPresets] = useState<Record<string, SizeDatabase>>(() => {
-    try { 
-      return JSON.parse(localStorage.getItem('fivenest_size_presets') || '{}'); 
-    } catch { 
-      return {}; 
-    }
-  });
-
-  const [activePreset, setActivePreset] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem('fivenest_active_size_preset');
-      const presets = JSON.parse(localStorage.getItem('fivenest_size_presets') || '{}');
-      if (saved && saved !== 'Standard Factory Sizing' && (saved === 'Default Size' || presets[saved])) {
-        return saved;
-      }
-      return 'Default Size';
-    } catch {
-      return 'Default Size';
-    }
-  });
+  const [activePreset, setActivePreset] = useState<string>(initialActivePreset);
 
   const [centerMarks, setCenterMarks] = useState<boolean>(() => {
+    if (initialLocalSnap?.centerMarks !== undefined) return initialLocalSnap.centerMarks;
     try {
       const saved = localStorage.getItem('fivenest_pref_center_marks');
       return saved !== null ? JSON.parse(saved) : true;
@@ -195,6 +184,7 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
   });
 
   const [sizeWatermarks, setSizeWatermarks] = useState<boolean>(() => {
+    if (initialLocalSnap?.sizeWatermarks !== undefined) return initialLocalSnap.sizeWatermarks;
     try {
       const saved = localStorage.getItem('fivenest_pref_size_watermarks');
       return saved !== null ? JSON.parse(saved) : true;
@@ -203,7 +193,19 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
     }
   });
 
-  const [collarExportSizes, setCollarExportSizes] = useState<CollarExportDimensions>(() => getCollarExportSizes());
+  const [collarExportSizes, setCollarExportSizes] = useState<CollarExportDimensions>(() => (
+    initialLocalSnap?.collarSizes || getCollarExportSizes()
+  ));
+
+  const handleUpdateAge = (size: string, val: string) => {
+    hasLocalEditRef.current = true;
+    setAgeMap(prev => {
+      const next = { ...prev, [size]: val };
+      try { localStorage.setItem('fivenest_size_age_map', JSON.stringify(next)); } catch {}
+      triggerCloudSync(sizeDB, savedPresets, activePreset, next);
+      return next;
+    });
+  };
 
   const handleUpdateCollarExportSize = (setKey: 'small' | 'big', dim: 'w' | 'h', val: number) => {
     setCollarExportSizes(prev => {
@@ -228,7 +230,7 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
     setTimeout(() => setSaveMessage(""), 3500);
   };
 
-  // Helper to persist Size Editor Data to Supabase database
+  // Helper to persist Size Editor Data to Supabase database scoped to User ID
   const buildCloudPayload = (
     newSizeDB: SizeDatabase,
     newPresets?: Record<string, SizeDatabase>,
@@ -243,7 +245,8 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
     collarSizes: getCollarExportSizes(),
     centerMarks,
     sizeWatermarks,
-    updatedAt: stampLocalSizesUpdatedAt(),
+    updatedAt: stampLocalSizesUpdatedAt(undefined, userId),
+    ...(userId ? { userId } : {}),
     ...(deletedPresets ? { deletedPresets } : {}),
   });
 
@@ -257,30 +260,41 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
   ) => {
     const payload = buildCloudPayload(newSizeDB, newPresets, newActivePreset, newAgeMap, deletedPresets);
     if (immediate) {
-      return flushCloudSizesSave(payload);
+      return flushCloudSizesSave(payload, userId);
     }
-    queueCloudSizesSave(payload);
+    queueCloudSizesSave(payload, userId);
     return Promise.resolve(true);
   };
 
-  // Load active size database from localStorage on mount & synchronize with Supabase
+  // Load active size database from per-user local store & synchronize with Supabase whenever User ID changes
   useEffect(() => {
     let isMounted = true;
-    const saved = localStorage.getItem('teedex_size_database');
-    if (saved) {
-      try {
-        const parsed = JSON.parse(saved);
-        setSizeDB(parsed);
-        if (onDatabaseChange) onDatabaseChange(parsed);
-      } catch (e) {
-        console.error("Failed to parse saved size database", e);
-      }
-    }
+    hasLocalEditRef.current = false;
 
-    // Pull calibrated factory sizing from Supabase database & merge safely
+    const localSnap = getLocalSizesDataSnapshot(userId);
+    const localPresets = localSnap?.savedPresets || {};
+    const localActive =
+      localSnap?.activePreset &&
+      localSnap.activePreset !== 'Standard Factory Sizing' &&
+      (localSnap.activePreset === 'Default Size' || localPresets[localSnap.activePreset])
+        ? localSnap.activePreset
+        : 'Default Size';
+    const localDb =
+      localSnap?.sizeDB ||
+      (localActive !== 'Default Size' && localPresets[localActive]) ||
+      defaultSizes;
+
+    setSavedPresets(localPresets);
+    setActivePreset(localActive);
+    setSizeDB(localDb);
+    if (localSnap?.ageMap) setAgeMap(localSnap.ageMap);
+    if (localSnap?.collarSizes) setCollarExportSizes(localSnap.collarSizes);
+    if (onDatabaseChange) onDatabaseChange(localDb);
+
+    // Pull calibrated factory sizing from Supabase database for this User ID & merge safely
     async function loadCloud() {
       try {
-        const cloudData = await fetchCloudSizesData();
+        const cloudData = await fetchCloudSizesData(userId);
         if (cloudData && isMounted) {
           if (cloudData.savedPresets) {
             setSavedPresets((prev) => ({
@@ -289,15 +303,24 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
             }));
           }
           if (!hasLocalEditRef.current) {
-            if (cloudData.sizeDB) {
-              setSizeDB(cloudData.sizeDB);
-              if (onDatabaseChange) onDatabaseChange(cloudData.sizeDB);
-            }
-            if (cloudData.activePreset) {
-              setActivePreset(cloudData.activePreset);
-            }
+            const resolvedActive =
+              cloudData.activePreset &&
+              (cloudData.activePreset === 'Default Size' || cloudData.savedPresets?.[cloudData.activePreset])
+                ? cloudData.activePreset
+                : 'Default Size';
+            const resolvedDb =
+              cloudData.sizeDB ||
+              (resolvedActive !== 'Default Size' && cloudData.savedPresets?.[resolvedActive]) ||
+              defaultSizes;
+
+            setSizeDB(resolvedDb);
+            setActivePreset(resolvedActive);
+            if (onDatabaseChange) onDatabaseChange(resolvedDb);
             if (cloudData.ageMap) {
               setAgeMap(cloudData.ageMap);
+            }
+            if (cloudData.collarSizes) {
+              setCollarExportSizes(cloudData.collarSizes);
             }
           }
         }
@@ -310,7 +333,7 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
     return () => {
       isMounted = false;
     };
-  }, []);
+  }, [userId]);
 
   // Update a single cell dimension in real time
   const handleUpdateCell = (
@@ -408,12 +431,12 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
       console.error('Failed to write preset to localStorage:', e);
     }
 
-    const deletedMap = clearLocalDeletedSizePreset(trimmed);
+    const deletedMap = clearLocalDeletedSizePreset(trimmed, userId);
     setSavedPresets(updatedPresets);
     setActivePreset(trimmed);
     if (onDatabaseChange) onDatabaseChange(clonedSizeDb);
     setPresetName('');
-    setSaveMessage(`Preset "${trimmed}" saved and added to Sizing Presets Manager!`);
+    setSaveMessage(`Preset "${trimmed}" saved as default for your account!`);
     setTimeout(() => setSaveMessage(""), 3500);
 
     triggerCloudSync(clonedSizeDb, updatedPresets, trimmed, ageMap, true, deletedMap).catch(() => {});
@@ -434,19 +457,31 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
       hasLocalEditRef.current = true;
       const updated = { ...savedPresets };
       delete updated[name];
-      const deletedMap = recordLocalDeletedSizePreset(name);
+      const deletedMap = recordLocalDeletedSizePreset(name, userId);
+      const deletingActive = name === activePreset;
+      const nextActive = deletingActive ? 'Default Size' : activePreset;
+      const nextDb = deletingActive ? defaultSizes : sizeDB;
+
       setSavedPresets(updated);
-      setActivePreset('Default Size');
-      setSizeDB(defaultSizes);
+      if (deletingActive) {
+        setActivePreset('Default Size');
+        setSizeDB(defaultSizes);
+      }
       try {
         localStorage.setItem('fivenest_size_presets', JSON.stringify(updated));
-        localStorage.setItem('fivenest_active_size_preset', 'Default Size');
-        localStorage.setItem('teedex_size_database', JSON.stringify(defaultSizes));
-        localStorage.setItem('fivenest_size_db', JSON.stringify(defaultSizes));
+        if (deletingActive) {
+          localStorage.setItem('fivenest_active_size_preset', 'Default Size');
+          localStorage.setItem('teedex_size_database', JSON.stringify(defaultSizes));
+          localStorage.setItem('fivenest_size_db', JSON.stringify(defaultSizes));
+        }
       } catch {}
-      if (onDatabaseChange) onDatabaseChange(defaultSizes);
-      triggerCloudSync(defaultSizes, updated, 'Default Size', ageMap, true, deletedMap).catch(() => {});
-      setSaveMessage(`Preset "${name}" deleted. Reverted to Default Size.`);
+      if (deletingActive && onDatabaseChange) onDatabaseChange(defaultSizes);
+      triggerCloudSync(nextDb, updated, nextActive, ageMap, true, deletedMap).catch(() => {});
+      setSaveMessage(
+        deletingActive
+          ? `Preset "${name}" deleted. Reverted to Default Size.`
+          : `Preset "${name}" deleted.`
+      );
       setTimeout(() => setSaveMessage(""), 3500);
     }
   };
@@ -595,11 +630,14 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
                 Active Sizing Preset
               </span>
               <span style={{ fontSize: '10px', background: '#DCFCE7', color: '#15803D', border: '1px solid #86EFAC', padding: '1px 8px', borderRadius: '10px', fontWeight: '800' }}>
-                LOADED & APPLIED
+                ACCOUNT DEFAULT
               </span>
             </div>
             <div style={{ fontSize: '16px', fontWeight: '800', color: '#111827', marginTop: '2px' }}>
               {activePreset}
+            </div>
+            <div style={{ fontSize: '11px', color: '#6B7280', marginTop: '2px' }}>
+              {userId ? `Auto-saved as default for this User ID (${userId.slice(0, 8)}…)` : 'Saved as your default on next sign-in'}
             </div>
           </div>
         </div>
@@ -716,6 +754,67 @@ export const SizesDb: React.FC<SizesDbProps> = ({ onDatabaseChange }) => {
             </button>
           </div>
         </div>
+
+        {/* Saved Custom Presets Strip with 1-Click Load (Default) & Delete */}
+        {Object.keys(savedPresets).length > 0 && (
+          <div style={{ marginTop: '12px', paddingTop: '12px', borderTop: '1px dashed #E5E7EB', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px' }}>
+            <span style={{ fontSize: '11px', fontWeight: '700', color: '#6B7280', textTransform: 'uppercase', letterSpacing: '0.04em', marginRight: '4px' }}>
+              Saved Presets:
+            </span>
+            {Object.keys(savedPresets).map((name) => {
+              const isCurrent = name === activePreset;
+              return (
+                <div
+                  key={name}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    borderRadius: '8px',
+                    border: isCurrent ? '1.5px solid #E4572E' : '1px solid #D1D5DB',
+                    background: isCurrent ? '#FFF0EB' : '#F9FAFB',
+                    overflow: 'hidden',
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleLoadPreset(name)}
+                    title={`Load "${name}" and set as default for your account`}
+                    style={{
+                      padding: '5px 10px',
+                      fontSize: '12px',
+                      fontWeight: isCurrent ? '800' : '600',
+                      color: isCurrent ? '#9A3412' : '#1F2937',
+                      background: 'transparent',
+                      border: 'none',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {isCurrent ? `★ ${name}` : name}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePreset(name)}
+                    title={`Delete preset "${name}"`}
+                    aria-label={`Delete preset ${name}`}
+                    style={{
+                      padding: '5px 8px',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      color: '#DC2626',
+                      background: isCurrent ? '#FEE2E2' : '#FEF2F2',
+                      border: 'none',
+                      borderLeft: '1px solid #FECACA',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* 3. Master Size Database Editor Panel (Direct Table Editor) */}

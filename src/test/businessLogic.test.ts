@@ -30,7 +30,13 @@ import {
   refundIncompleteExportSession,
   recoverCrashedExportSessions,
 } from '../lib/exportHoldService';
-import { mergeSizesData, type SizeEditorData } from '../lib/sizesSyncService';
+import {
+  mergeSizesData,
+  syncToLocalStorage,
+  getLocalSizesDataSnapshot,
+  switchActiveUserSizesCache,
+  type SizeEditorData,
+} from '../lib/sizesSyncService';
 import { defaultSizes, DEFAULT_SIZE_AGE_MAP, DEFAULT_COLLAR_EXPORT_SIZES } from '../components/studio/sizesDb';
 
 function makeEmptyStore(): OrderStore {
@@ -449,5 +455,54 @@ describe('Size Grading Preset Persistence & Merge', () => {
     };
     const mergedAfterDelete = mergeSizesData(afterDelete, oldCloud)!;
     expect(Object.keys(mergedAfterDelete.savedPresets)).toEqual(['FootballSlim']);
+  });
+
+  it('isolates last selected size preset default strictly per User ID across account switches', () => {
+    localStorage.clear();
+
+    const slimFit = JSON.parse(JSON.stringify(defaultSizes));
+    slimFit['40'].front.w = 23.5;
+
+    // Sign in User A and set FootballSlim as User A's active default
+    switchActiveUserSizesCache('user-a-111');
+    syncToLocalStorage({
+      sizeDB: slimFit,
+      savedPresets: { FootballSlim: slimFit },
+      activePreset: 'FootballSlim',
+      ageMap: DEFAULT_SIZE_AGE_MAP,
+      collarSizes: DEFAULT_COLLAR_EXPORT_SIZES,
+      updatedAt: '2026-12-31T12:00:00.000Z',
+    }, 'user-a-111');
+
+    // Switch browser session to User B -> clean Default Size, zero leakage from User A
+    const userBInitial = switchActiveUserSizesCache('user-b-222');
+    expect(userBInitial.activePreset).toBe('Default Size');
+    expect(Object.keys(userBInitial.savedPresets)).toEqual([]);
+    expect(userBInitial.sizeDB['40'].front.w).toBe(defaultSizes['40'].front.w);
+    expect(localStorage.getItem('fivenest_active_size_preset')).toBe('Default Size');
+
+    // Save a different default preset for User B
+    const boxyFit = JSON.parse(JSON.stringify(defaultSizes));
+    boxyFit['40'].front.w = 25;
+    syncToLocalStorage({
+      sizeDB: boxyFit,
+      savedPresets: { BoxyCut: boxyFit },
+      activePreset: 'BoxyCut',
+      ageMap: DEFAULT_SIZE_AGE_MAP,
+      collarSizes: DEFAULT_COLLAR_EXPORT_SIZES,
+      updatedAt: '2026-12-31T12:05:00.000Z',
+    }, 'user-b-222');
+
+    // Switch back to User A -> User A's last selected FootballSlim & 23.5" immediately become default again
+    const restoredA = switchActiveUserSizesCache('user-a-111');
+    expect(restoredA.activePreset).toBe('FootballSlim');
+    expect(restoredA.sizeDB['40'].front.w).toBe(23.5);
+    expect(Object.keys(restoredA.savedPresets)).toEqual(['FootballSlim']);
+    expect(localStorage.getItem('fivenest_active_size_preset')).toBe('FootballSlim');
+
+    // User B snapshot remains independently intact
+    const snapB = getLocalSizesDataSnapshot('user-b-222')!;
+    expect(snapB.activePreset).toBe('BoxyCut');
+    expect(snapB.sizeDB!['40'].front.w).toBe(25);
   });
 });

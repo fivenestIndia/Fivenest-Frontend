@@ -23,6 +23,7 @@ import {
   flushCloudSizesSave,
   clearLocalDeletedSizePreset,
   recordLocalDeletedSizePreset,
+  getLocalSizesDataSnapshot,
 } from '../../lib/sizesSyncService';
 import { getLocalPresets, savePresetToIndexedDB, deletePresetFromIndexedDB, MAX_CLOUD_PRESETS, isPresetValid, formatTimeRemaining } from '../../lib/presetsSyncService';
 
@@ -125,43 +126,62 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
     setLocalSizeDB(updated);
   };
 
-  // Size Presets states (synced with localStorage & desktop editor)
+  // Size Presets states (isolated per User ID & synced with desktop editor + Supabase)
   const [savedSizePresets, setSavedSizePresets] = useState<Record<string, SizeDatabase>>(() => {
-    try {
-      return JSON.parse(localStorage.getItem('fivenest_size_presets') || '{}');
-    } catch {
-      return {};
-    }
+    const snap = getLocalSizesDataSnapshot(currentUser?.id);
+    return snap?.savedPresets || {};
   });
   const [activeSizePreset, setActiveSizePreset] = useState<string>(() => {
-    try {
-      const saved = localStorage.getItem('fivenest_active_size_preset');
-      const presets = JSON.parse(localStorage.getItem('fivenest_size_presets') || '{}');
-      if (saved && (saved === 'Default Size' || presets[saved])) {
-        return saved;
-      }
-      return 'Default Size';
-    } catch {
-      return 'Default Size';
+    const snap = getLocalSizesDataSnapshot(currentUser?.id);
+    const saved = snap?.activePreset;
+    const presets = snap?.savedPresets || {};
+    if (saved && (saved === 'Default Size' || presets[saved])) {
+      return saved;
     }
+    return 'Default Size';
   });
   const [newSizePresetName, setNewSizePresetName] = useState<string>('');
   const [sizePresetFeedback, setSizePresetFeedback] = useState<string | null>(null);
 
+  // Refresh mobile preset selector whenever User ID changes or Size modal opens
+  useEffect(() => {
+    const snap = getLocalSizesDataSnapshot(currentUser?.id);
+    const presets = snap?.savedPresets || {};
+    const active = snap?.activePreset && (snap.activePreset === 'Default Size' || presets[snap.activePreset])
+      ? snap.activePreset
+      : 'Default Size';
+    setSavedSizePresets(presets);
+    setActiveSizePreset(active);
+    if (snap?.sizeDB) {
+      setLocalSizeDB(snap.sizeDB);
+    } else if (active !== 'Default Size' && presets[active]) {
+      setLocalSizeDB(presets[active]);
+    }
+  }, [currentUser?.id, showSizeModal]);
+
   const handleLoadSizePreset = (presetName: string) => {
     let targetDb: SizeDatabase = defaultSizes;
     if (presetName === 'Default Size') {
-      targetDb = defaultSizes;
+      targetDb = JSON.parse(JSON.stringify(defaultSizes));
     } else if (savedSizePresets[presetName]) {
-      targetDb = savedSizePresets[presetName];
+      targetDb = JSON.parse(JSON.stringify(savedSizePresets[presetName]));
     }
     setLocalSizeDB(targetDb);
     setActiveSizePreset(presetName);
-    localStorage.setItem('fivenest_active_size_preset', presetName);
-    localStorage.setItem('teedex_size_database', JSON.stringify(targetDb));
-    localStorage.setItem('fivenest_size_db', JSON.stringify(targetDb));
+    try {
+      localStorage.setItem('fivenest_active_size_preset', presetName);
+      localStorage.setItem('teedex_size_database', JSON.stringify(targetDb));
+      localStorage.setItem('fivenest_size_db', JSON.stringify(targetDb));
+    } catch {}
     if (onSizeDBChange) onSizeDBChange(targetDb);
-    setSizePresetFeedback(`Loaded preset "${presetName}"`);
+    flushCloudSizesSave({
+      sizeDB: targetDb,
+      savedPresets: savedSizePresets,
+      activePreset: presetName,
+      ageMap: DEFAULT_SIZE_AGE_MAP,
+      collarSizes: getCollarExportSizes(),
+    }, currentUser?.id).catch(() => {});
+    setSizePresetFeedback(`Loaded preset "${presetName}" as your default`);
     setTimeout(() => setSizePresetFeedback(null), 3000);
     confetti({ particleCount: 25, spread: 40 });
   };
@@ -178,7 +198,7 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
     }
     const clonedSizeDb = JSON.parse(JSON.stringify(localSizeDB));
     const updatedPresets = { ...savedSizePresets, [trimmed]: clonedSizeDb };
-    const deletedPresets = clearLocalDeletedSizePreset(trimmed);
+    const deletedPresets = clearLocalDeletedSizePreset(trimmed, currentUser?.id);
     setSavedSizePresets(updatedPresets);
     setActiveSizePreset(trimmed);
     try {
@@ -195,9 +215,9 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
       ageMap: DEFAULT_SIZE_AGE_MAP,
       collarSizes: getCollarExportSizes(),
       deletedPresets,
-    }).catch(() => {});
+    }, currentUser?.id).catch(() => {});
     setNewSizePresetName('');
-    setSizePresetFeedback(`Preset "${trimmed}" saved successfully!`);
+    setSizePresetFeedback(`Preset "${trimmed}" saved as default!`);
     setTimeout(() => setSizePresetFeedback(null), 3500);
     confetti({ particleCount: 40, spread: 60 });
   };
@@ -207,10 +227,13 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
     if (window.confirm(`Delete preset "${presetToDelete}"?`)) {
       const updated = { ...savedSizePresets };
       delete updated[presetToDelete];
-      const deletedPresets = recordLocalDeletedSizePreset(presetToDelete);
+      const deletedPresets = recordLocalDeletedSizePreset(presetToDelete, currentUser?.id);
+      const deletingActive = activeSizePreset === presetToDelete;
+      const nextActive = deletingActive ? 'Default Size' : activeSizePreset;
+      const nextDb = deletingActive ? defaultSizes : localSizeDB;
       setSavedSizePresets(updated);
       try { localStorage.setItem('fivenest_size_presets', JSON.stringify(updated)); } catch {}
-      if (activeSizePreset === presetToDelete) {
+      if (deletingActive) {
         setActiveSizePreset('Default Size');
         setLocalSizeDB(defaultSizes);
         try {
@@ -221,13 +244,13 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
         if (onSizeDBChange) onSizeDBChange(defaultSizes);
       }
       flushCloudSizesSave({
-        sizeDB: defaultSizes,
+        sizeDB: nextDb,
         savedPresets: updated,
-        activePreset: 'Default Size',
+        activePreset: nextActive,
         ageMap: DEFAULT_SIZE_AGE_MAP,
         collarSizes: getCollarExportSizes(),
         deletedPresets,
-      }).catch(() => {});
+      }, currentUser?.id).catch(() => {});
       setSizePresetFeedback(`Preset "${presetToDelete}" deleted.`);
       setTimeout(() => setSizePresetFeedback(null), 3000);
     }
@@ -253,7 +276,7 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
       activePreset: activeSizePreset,
       ageMap: DEFAULT_SIZE_AGE_MAP,
       collarSizes: getCollarExportSizes(),
-    }).catch(() => {});
+    }, currentUser?.id).catch(() => {});
     confetti({ particleCount: 35, spread: 45 });
     setShowSizeModal(false);
   };
@@ -272,7 +295,7 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
         activePreset: 'Default Size',
         ageMap: DEFAULT_SIZE_AGE_MAP,
         collarSizes: getCollarExportSizes(),
-      });
+      }, currentUser?.id);
       confetti({ particleCount: 20, spread: 30 });
     }
   };
@@ -3419,6 +3442,63 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
                     <span>Save Preset</span>
                   </button>
                 </div>
+
+                {/* Saved Custom Presets Chips with Quick Load & Delete */}
+                {Object.keys(savedSizePresets).length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', paddingTop: '6px', borderTop: '1px dashed rgba(255,255,255,0.12)' }}>
+                    {Object.keys(savedSizePresets).map((name) => {
+                      const isCur = name === activeSizePreset;
+                      return (
+                        <div
+                          key={name}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            borderRadius: '7px',
+                            border: isCur ? '1px solid #FF6B3D' : '1px solid rgba(255,255,255,0.15)',
+                            background: isCur ? 'rgba(255, 107, 61, 0.16)' : 'rgba(15, 23, 42, 0.8)',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => handleLoadSizePreset(name)}
+                            style={{
+                              padding: '4px 8px',
+                              fontSize: '11px',
+                              fontWeight: isCur ? '800' : '600',
+                              color: isCur ? '#FDBA74' : '#E2E8F0',
+                              background: 'transparent',
+                              border: 'none',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {isCur ? `★ ${name}` : name}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteSizePreset(name)}
+                            title={`Delete preset "${name}"`}
+                            aria-label={`Delete preset ${name}`}
+                            style={{
+                              padding: '4px 7px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              color: '#F87171',
+                              background: 'rgba(239, 68, 68, 0.14)',
+                              border: 'none',
+                              borderLeft: '1px solid rgba(239, 68, 68, 0.28)',
+                              cursor: 'pointer',
+                            }}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {sizePresetFeedback && (
                   <div style={{

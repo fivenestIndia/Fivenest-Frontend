@@ -9,7 +9,7 @@ import { OrderEntry } from '../components/studio/orderEntry';
 import type { PlayerRecord, OrderMetadata } from '../components/studio/orderEntry';
 import { SizesDb, defaultSizes } from '../components/studio/sizesDb';
 import type { SizeDatabase } from '../components/studio/sizesDb';
-import { fetchCloudSizesData } from '../lib/sizesSyncService';
+import { fetchCloudSizesData, switchActiveUserSizesCache } from '../lib/sizesSyncService';
 import { NestingView, type NestingViewHandle } from '../components/studio/nestingView';
 import { MobileStudioView } from '../components/studio/MobileStudioView';
 import { HelpCenter } from '../components/studio/helpCenter';
@@ -192,13 +192,6 @@ export default function WebStudio() {
         console.error("Failed to parse saved size database", e);
       }
     }
-
-    // Pull calibrated factory sizes from Supabase database
-    fetchCloudSizesData().then((cloudData) => {
-      if (cloudData?.sizeDB) {
-        setSizeDB(cloudData.sizeDB);
-      }
-    }).catch(() => {});
 
     const savedTestMode = localStorage.getItem('fivenest_test_mode');
     if (savedTestMode) {
@@ -427,6 +420,28 @@ export default function WebStudio() {
     }
   }, []);
 
+  // Sync per-User-ID size preset default whenever user logs in, switches accounts, or logs out
+  useEffect(() => {
+    let isMounted = true;
+    const uid = currentUser?.id || null;
+    if (uid || !currentUser) {
+      const localCache = switchActiveUserSizesCache(uid);
+      if (localCache?.sizeDB) {
+        setSizeDB(localCache.sizeDB);
+      }
+    }
+    if (uid || currentUser?.email) {
+      fetchCloudSizesData(uid).then((cloudData) => {
+        if (isMounted && cloudData?.sizeDB) {
+          setSizeDB(cloudData.sizeDB);
+        }
+      }).catch(() => {});
+    }
+    return () => {
+      isMounted = false;
+    };
+  }, [currentUser?.id, currentUser?.email]);
+
   const handleSizeDatabaseChange = (newDb: SizeDatabase) => {
     setSizeDB(newDb);
   };
@@ -523,7 +538,7 @@ export default function WebStudio() {
                 </button>
               </div>
               <div style={{ overflow: 'auto', flex: 1, padding: '16px' }}>
-                <SizesDb onDatabaseChange={handleSizeDatabaseChange} />
+                <SizesDb userId={currentUser?.id} onDatabaseChange={handleSizeDatabaseChange} />
               </div>
             </div>
           </div>
@@ -1017,7 +1032,7 @@ export default function WebStudio() {
               </button>
             </div>
             <div style={{ overflow: 'auto', flex: 1, padding: '20px' }}>
-              <SizesDb onDatabaseChange={handleSizeDatabaseChange} />
+              <SizesDb userId={currentUser?.id} onDatabaseChange={handleSizeDatabaseChange} />
             </div>
           </div>
         </div>
