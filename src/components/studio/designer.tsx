@@ -10759,7 +10759,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
               <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                 <input 
                   type="file" 
-                  accept=".otf,.ttf,.woff,.woff2,font/otf,font/ttf,font/woff,font/woff2,application/x-font-opentype,application/x-font-truetype,application/font-woff,application/font-woff2" 
+                  accept=".otf,.OTF,.ttf,.TTF,.woff,.WOFF,.woff2,.WOFF2,font/otf,font/ttf,font/woff,font/woff2,font/sfnt,application/x-font-ttf,application/x-font-opentype,application/x-font-truetype,application/font-woff,application/font-woff2" 
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (file) {
@@ -10768,7 +10768,11 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
                         const filtered = customFonts.filter(f => f.name !== newFont.name);
                         const updated = [...filtered, newFont];
                         setCustomFonts(updated);
-                        localStorage.setItem('teedex_custom_fonts', JSON.stringify(updated));
+                        try {
+                          localStorage.setItem('teedex_custom_fonts', JSON.stringify(updated));
+                        } catch (storageErr) {
+                          console.warn('Could not persist custom font to localStorage (quota):', storageErr);
+                        }
                         window.dispatchEvent(new Event('storage-preference-changed'));
                         setPrefTrigger(prev => prev + 1);
 

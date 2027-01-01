@@ -6,16 +6,28 @@
  * unconsumed trailing garbage bytes from downloaders/scrapers, and table checksum mismatches).
  */
 
-// Convert ArrayBuffer or Uint8Array to a Base64 Data URL safely in chunks
-export function arrayBufferToDataUrl(buffer: ArrayBuffer | Uint8Array, mime = 'font/truetype'): string {
+export function detectFontMimeType(buffer: ArrayBuffer | Uint8Array): string {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  if (bytes.length >= 4) {
+    const tag = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+    if (tag === 'OTTO') return 'font/otf';
+    if (tag === 'wOFF') return 'font/woff';
+    if (tag === 'wOF2') return 'font/woff2';
+  }
+  return 'font/ttf';
+}
+
+// Convert ArrayBuffer or Uint8Array to a Base64 Data URL safely in chunks
+export function arrayBufferToDataUrl(buffer: ArrayBuffer | Uint8Array, mime?: string): string {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const resolvedMime = mime || detectFontMimeType(bytes);
   let binary = '';
   const chunkSize = 8192;
   for (let i = 0; i < bytes.length; i += chunkSize) {
     const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
     binary += String.fromCharCode.apply(null, chunk as unknown as number[]);
   }
-  return `data:${mime};charset=utf-8;base64,${btoa(binary)}`;
+  return `data:${resolvedMime};base64,${btoa(binary)}`;
 }
 
 // Convert Base64 Data URL to ArrayBuffer
@@ -83,9 +95,9 @@ export function extractFontFamily(buffer: ArrayBuffer, fallbackFilename: string)
       }
     }
 
-    const candidate = familyName || fullName;
-    if (candidate && candidate.length > 1 && candidate.length < 60) {
-      return candidate.trim();
+    const candidate = (familyName || fullName).replace(/["'\\;\r\n]/g, '').trim();
+    if (candidate && candidate.length >= 1 && candidate.length < 64) {
+      return candidate;
     }
   } catch (e) {
     console.warn("Failed to extract font name from binary:", e);
@@ -143,8 +155,9 @@ export function cleanRebuildFont(
 
     if (tables.length === 0) return buffer;
 
-    // OpenType spec strictly mandates alphabetical table tag order in directory
-    tables.sort((a, b) => a.tag.localeCompare(b.tag));
+    // OpenType spec strictly mandates ascending ASCII byte order for table tags
+    // (e.g. 'OS/2' 0x4F532F32 MUST precede 'cmap' 0x636D6170; localeCompare breaks this!)
+    tables.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
 
     const newNumTables = tables.length;
     const maxPow2 = 1 << Math.floor(Math.log2(newNumTables));
@@ -209,6 +222,39 @@ export function cleanRebuildFont(
             kView.setUint16(12, nPairs * 6 - maxPow * 6);
           }
         }
+      }
+
+      // Repair malformed cmap Format 4 searchRange / entrySelector / rangeShift (common in Shree-Lipi / PC converters)
+      if (t.tag === 'cmap' && tData.length >= 12) {
+        const cView = new DataView(tData.buffer, tData.byteOffset, tData.byteLength);
+        const cmapTables = cView.getUint16(2);
+        const repairedOffsets = new Set<number>();
+        for (let r = 0; r < cmapTables; r++) {
+          const recOff = 4 + r * 8;
+          if (recOff + 8 > tData.length) break;
+          const subOff = cView.getUint32(recOff + 4);
+          if (repairedOffsets.has(subOff) || subOff + 14 > tData.length) continue;
+          repairedOffsets.add(subOff);
+          const fmt = cView.getUint16(subOff);
+          if (fmt === 4) {
+            const segCountX2 = cView.getUint16(subOff + 6);
+            const segCount = segCountX2 >>> 1;
+            if (segCount >= 1) {
+              const maxPow = 1 << Math.floor(Math.log2(segCount));
+              const sr = maxPow * 2;
+              const es = Math.floor(Math.log2(maxPow));
+              const rs = Math.max(0, segCountX2 - sr);
+              cView.setUint16(subOff + 8, sr);
+              cView.setUint16(subOff + 10, es);
+              cView.setUint16(subOff + 12, rs);
+            }
+          }
+        }
+      }
+
+      // OpenType spec requires head.checkSumAdjustment (bytes 8..11) to be zeroed before table checksum
+      if (t.tag === 'head' && tData.length >= 12) {
+        tData.fill(0, 8, 12);
       }
 
       // Compute table checksum

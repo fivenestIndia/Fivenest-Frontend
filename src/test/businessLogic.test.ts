@@ -30,13 +30,8 @@ import {
   refundIncompleteExportSession,
   recoverCrashedExportSessions,
 } from '../lib/exportHoldService';
-import {
-  mergeSizesData,
-  syncToLocalStorage,
-  getLocalSizesDataSnapshot,
-  switchActiveUserSizesCache,
-  type SizeEditorData,
-} from '../lib/sizesSyncService';
+import { mergeSizesData, syncToLocalStorage, getLocalSizesDataSnapshot, switchActiveUserSizesCache, type SizeEditorData } from '../lib/sizesSyncService';
+import { cleanRebuildFont, detectFontMimeType, arrayBufferToDataUrl } from '../lib/fontLoader';
 import { defaultSizes, DEFAULT_SIZE_AGE_MAP, DEFAULT_COLLAR_EXPORT_SIZES } from '../components/studio/sizesDb';
 
 function makeEmptyStore(): OrderStore {
@@ -504,5 +499,94 @@ describe('Size Grading Preset Persistence & Merge', () => {
     const snapB = getLocalSizesDataSnapshot('user-b-222')!;
     expect(snapB.activePreset).toBe('BoxyCut');
     expect(snapB.sizeDB!['40'].front.w).toBe(25);
+  });
+});
+
+describe('PC Font Sanitizer (OS/2 ASCII order, cmap rangeShift, post 3.0)', () => {
+  it('sorts OS/2 before cmap in strict ASCII order, repairs cmap Format 4 rangeShift, and fixes head checkSumAdjustment', () => {
+    // Build a minimal SFNT buffer with 'cmap' (bad rangeShift=0), 'head' (54 bytes), 'OS/2' (4 bytes), 'post' (36 bytes format 2.0) + 12 trailing garbage bytes
+    const cmap = new Uint8Array(28);
+    const cv = new DataView(cmap.buffer);
+    cv.setUint16(0, 0); // version
+    cv.setUint16(2, 1); // numTables
+    cv.setUint16(4, 3); // platformID
+    cv.setUint16(6, 1); // encodingID
+    cv.setUint32(8, 12); // offset to format 4 subtable
+    cv.setUint16(12, 4); // format 4
+    cv.setUint16(14, 16); // length
+    cv.setUint16(16, 0); // language
+    cv.setUint16(18, 44); // segCountX2 (22 segments)
+    cv.setUint16(20, 32); // searchRange
+    cv.setUint16(22, 4); // entrySelector
+    cv.setUint16(24, 0); // malformed rangeShift=0 (should become 12)
+
+    const head = new Uint8Array(54);
+    const hv = new DataView(head.buffer);
+    hv.setUint32(0, 0x00010000);
+    hv.setUint32(12, 0x5f0f3cf5); // magicNumber
+    hv.setUint16(18, 1000); // unitsPerEm
+
+    const os2 = new Uint8Array([0x00, 0x01, 0x01, 0x90]);
+    const post = new Uint8Array(36);
+    new DataView(post.buffer).setUint32(0, 0x00020000);
+
+    const inputTables = [
+      { tag: 'cmap', data: cmap },
+      { tag: 'head', data: head },
+      { tag: 'OS/2', data: os2 },
+      { tag: 'post', data: post },
+    ];
+    let offset = 12 + inputTables.length * 16;
+    const raw = new Uint8Array(offset + 28 + 56 + 4 + 36 + 12); // includes +12 trailing garbage
+    const rv = new DataView(raw.buffer);
+    rv.setUint32(0, 0x00010000);
+    rv.setUint16(4, inputTables.length);
+    inputTables.forEach((t, i) => {
+      const d = 12 + i * 16;
+      for (let c = 0; c < 4; c++) raw[d + c] = t.tag.charCodeAt(c);
+      rv.setUint32(d + 8, offset);
+      rv.setUint32(d + 12, t.data.length);
+      raw.set(t.data, offset);
+      offset = (offset + t.data.length + 3) & ~3;
+    });
+
+    const rebuilt = cleanRebuildFont(raw.buffer, { postFormat3: true, dropKern: true });
+    const out = new Uint8Array(rebuilt);
+    const ov = new DataView(rebuilt);
+
+    // Must trim trailing garbage and align cleanly
+    expect(rebuilt.byteLength).toBe(12 + 4 * 16 + 28 + 56 + 4 + 32);
+
+    // Strict ASCII binary directory order: OS/2 MUST come before cmap!
+    const outTags: string[] = [];
+    const tableOffsets: Record<string, { offset: number; length: number; checkSum: number }> = {};
+    for (let i = 0; i < 4; i++) {
+      const d = 12 + i * 16;
+      const tag = String.fromCharCode(out[d], out[d + 1], out[d + 2], out[d + 3]);
+      outTags.push(tag);
+      tableOffsets[tag] = {
+        checkSum: ov.getUint32(d + 4),
+        offset: ov.getUint32(d + 8),
+        length: ov.getUint32(d + 12),
+      };
+    }
+    expect(outTags).toEqual(['OS/2', 'cmap', 'head', 'post']);
+
+    // Repaired cmap format 4 rangeShift MUST be segCountX2 - searchRange = 12
+    expect(ov.getUint16(tableOffsets['cmap'].offset + 12 + 12)).toBe(12);
+    // Repaired post MUST be format 3.0 (32 bytes)
+    expect(ov.getUint32(tableOffsets['post'].offset)).toBe(0x00030000);
+    expect(tableOffsets['post'].length).toBe(32);
+
+    // Whole-font checksum MUST equal 0xB1B0AFBA
+    let totalSum = 0;
+    for (let i = 0; i < out.length; i += 4) {
+      totalSum = (totalSum + ov.getUint32(i)) >>> 0;
+    }
+    expect(totalSum).toBe(0xb1b0afba);
+
+    // MIME & DataURL format
+    expect(detectFontMimeType(out)).toBe('font/ttf');
+    expect(arrayBufferToDataUrl(out).startsWith('data:font/ttf;base64,')).toBe(true);
   });
 });
