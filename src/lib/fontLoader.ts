@@ -389,3 +389,70 @@ export async function processAndRegisterUploadedFont(file: File): Promise<{ name
     url: dataUrl
   };
 }
+
+// Legacy ANSI-encoded Indic / Devanagari / Script fonts where case changes glyph slots
+// (e.g. Shree-Lipi 'ö' -> 'ह' vs 'Ö' -> 'द्र') and glyphs rely on kerning/ligatures
+const LEGACY_INDIC_FONT_REGEX =
+  /shree|dev\d|kruti|devlys|chanakya|akruti|shivaji|aps[-_ ]|kiran|nudi|baraha|sulekha|sahitya|kundli|lok|walkman|susha/i;
+
+// Complex Indic / Arabic / combining mark Unicode ranges that require full-string OpenType GSUB/GPOS shaping
+const COMPLEX_UNICODE_REGEX = /[\u0900-\u0DFF\u0600-\u06FF\u0300-\u036F\u200C\u200D]/;
+
+// Extended non-ASCII characters (e.g. Shree-Lipi/ANSI Windows-1252 slots like ö, é, ü) or ANSI Indic punctuation markers
+const LEGACY_INDIC_TEXT_REGEX = /[^\x20-\x7E]|[\\|~^\[\]{}]/;
+
+export function isLegacyIndicFont(fontFamily?: string | null): boolean {
+  if (!fontFamily) return false;
+  return LEGACY_INDIC_FONT_REGEX.test(fontFamily);
+}
+
+/**
+ * Resolves text case safely: never calls .toUpperCase() on legacy Indic/ANSI fonts
+ * or text containing extended Windows-1252 / Indic characters or markers (e.g. 'öX\\'),
+ * because uppercasing alters Devanagari glyph mappings ('ö' -> 'Ö' turns 'ह' into 'द्र').
+ */
+export function resolveCanvasDisplayText(
+  text: string,
+  caseType?: string | null,
+  fontFamily?: string | null
+): string {
+  if (!text) return '';
+  if (caseType !== 'uppercase' && caseType !== 'lowercase') return text;
+  if (isLegacyIndicFont(fontFamily) || COMPLEX_UNICODE_REGEX.test(text) || LEGACY_INDIC_TEXT_REGEX.test(text)) {
+    return text;
+  }
+  return caseType === 'uppercase' ? text.toUpperCase() : text.toLowerCase();
+}
+
+/**
+ * Returns true when straight text MUST be drawn as a single unsplit shaped string
+ * (no character-by-character fillText splitting on letterSpacing), preserving OpenType
+ * GSUB/GPOS Devanagari shaping (e.g. Khand 'हृदय') and Shree-Lipi kerning/matras.
+ */
+export function shouldPreserveShapedTextRun(
+  displayText: string,
+  fontFamily?: string | null
+): boolean {
+  if (!displayText) return true;
+  if (isLegacyIndicFont(fontFamily)) return true;
+  if (COMPLEX_UNICODE_REGEX.test(displayText) || LEGACY_INDIC_TEXT_REGEX.test(displayText)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Segments text by grapheme clusters when available so combining vowel signs/matras
+ * stay attached to their base consonant in arch or vertical text modes.
+ */
+export function splitCanvasGraphemes(text: string): string[] {
+  if (!text) return [];
+  try {
+    const Seg = (Intl as any)?.Segmenter;
+    if (typeof Seg === 'function') {
+      const seg = new Seg(undefined, { granularity: 'grapheme' });
+      return Array.from(seg.segment(text), (s: any) => s.segment);
+    }
+  } catch {}
+  return Array.from(text);
+}

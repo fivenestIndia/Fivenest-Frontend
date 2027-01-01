@@ -13,7 +13,13 @@ import { ExportProcessingModal } from './ExportProcessingModal';
 import { recordBillingExport } from './billingSystem';
 import { recordExportEvent } from '../../lib/exportTrackerService';
 import { initiateRazorpayRecharge } from '../../lib/razorpayService';
-import { loadFontBinaryIntoBrowser, dataUrlToArrayBuffer } from '../../lib/fontLoader';
+import {
+  loadFontBinaryIntoBrowser,
+  dataUrlToArrayBuffer,
+  resolveCanvasDisplayText,
+  shouldPreserveShapedTextRun,
+  splitCanvasGraphemes,
+} from '../../lib/fontLoader';
 import { SubscriptionModal } from './SubscriptionModal';
 import { 
   getUserJerseyRate, 
@@ -2113,16 +2119,22 @@ export const NestingView = forwardRef<NestingViewHandle, NestingViewProps>(funct
           (ctx as any).letterSpacing = '0px';
         }
 
-        const displayName = textConf.caseType === 'uppercase' ? text.toUpperCase() : text;
+        const displayName = resolveCanvasDisplayText(text, textConf.caseType, textConf.fontFamily);
         if (!displayName) {
           ctx.restore();
           return;
         }
 
-        const chars = Array.from(displayName);
+        const preserveShaped = shouldPreserveShapedTextRun(displayName, textConf.fontFamily);
+        const chars = splitCanvasGraphemes(displayName);
         const charWidths = chars.map(c => ctx.measureText(c).width);
-        const rawTextW = charWidths.reduce((sum, w) => sum + w, 0);
-        const spacingPx = (textConf.letterSpacing && textConf.letterSpacing > 0) ? Math.round(textConf.letterSpacing * scaleDpi) : 0;
+        const shapedTextW = ctx.measureText(displayName).width;
+        const spacingPx = (!preserveShaped && textConf.letterSpacing && textConf.letterSpacing > 0)
+          ? Math.round(textConf.letterSpacing * scaleDpi)
+          : 0;
+        const rawTextW = (spacingPx <= 0 && !textConf.isVertical && textConf.effect !== 'arch')
+          ? shapedTextW
+          : charWidths.reduce((sum, w) => sum + w, 0);
         const totalSpacing = Math.max(0, chars.length - 1) * spacingPx;
         const totalTextW = rawTextW + totalSpacing;
 

@@ -6,7 +6,7 @@ import {
 } from 'lucide-react';
 import type { CorelTool } from './ToolBox';
 import { getEffectiveStrokes, type PanelConfig, type TextConfig, type StrokeConfig } from '../designer';
-import { loadFontBinaryIntoBrowser, dataUrlToArrayBuffer } from '../../../lib/fontLoader';
+import { loadFontBinaryIntoBrowser, dataUrlToArrayBuffer, isLegacyIndicFont } from '../../../lib/fontLoader';
 
 export interface TextLiveMetrics {
   w: number;
@@ -116,10 +116,15 @@ export const PropertyBar: React.FC<PropertyBarProps> = ({
   const updateActiveText = (fields: Partial<TextConfig>) => {
     if (!activeTextConfig) return;
     const configKey = resolvedLayer === 'name' ? 'nameConfig' : resolvedLayer === 'number' ? 'numberConfig' : 'sizeTagConfig';
+    const nextFields: Partial<TextConfig> = { ...fields };
+    if (fields.fontFamily && isLegacyIndicFont(fields.fontFamily)) {
+      if (nextFields.caseType === undefined) nextFields.caseType = 'normal';
+      if (nextFields.letterSpacing === undefined) nextFields.letterSpacing = 0;
+    }
     onUpdatePanel({
       [configKey]: {
         ...activeTextConfig,
-        ...fields
+        ...nextFields
       }
     });
   };

@@ -25,6 +25,7 @@ import {
   recordLocalDeletedSizePreset,
   getLocalSizesDataSnapshot,
 } from '../../lib/sizesSyncService';
+import { resolveCanvasDisplayText, splitCanvasGraphemes } from '../../lib/fontLoader';
 import { getLocalPresets, savePresetToIndexedDB, deletePresetFromIndexedDB, MAX_CLOUD_PRESETS, isPresetValid, formatTimeRemaining } from '../../lib/presetsSyncService';
 
 const FONT_OPTIONS = [
@@ -719,10 +720,10 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
 
     // 4. Draw Player Name
     if (panelConf.nameConfig?.enabled && (activePanel === 'front' || activePanel === 'back')) {
-      const nameText = previewName || 'FIVENEST';
+      const family = panelConf.nameConfig.fontFamily || 'OldSport02AthleticNcv-E0gj';
+      const nameText = resolveCanvasDisplayText(previewName || 'FIVENEST', panelConf.nameConfig.caseType, family);
       const nameScaleX = panelConf.nameConfig.scaleX ?? 1.10;
       const fontSizePx = Math.max(12, Math.round((panelConf.nameConfig.fontSize / 30) * canvasH));
-      const family = panelConf.nameConfig.fontFamily || 'OldSport02AthleticNcv-E0gj';
       const nameWeight = panelConf.nameConfig.fontWeight === 'bold' ? 'bold ' : '';
       ctx.font = `${nameWeight}${fontSizePx}px "${family}", sans-serif`;
       ctx.textAlign = 'center';
@@ -744,7 +745,7 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
 
       if (panelConf.nameConfig.isVertical) {
         const vAlign = panelConf.nameConfig.verticalAlign || 'top';
-        const chars = Array.from(nameText);
+        const chars = splitCanvasGraphemes(nameText);
         const charStep = fontSizePx * 1.08;
         const spacingPx = panelConf.nameConfig.letterSpacing ? Math.round(panelConf.nameConfig.letterSpacing * (canvasW / 15)) : 0;
         const vertSpacing = spacingPx;
@@ -799,7 +800,7 @@ export const MobileStudioView: React.FC<MobileStudioViewProps> = ({
       } else if (panelConf.nameConfig.effect === 'arch') {
         const curveAmount = Math.max(5, Math.min(100, panelConf.nameConfig.curveAmount ?? 35));
         const radius = Math.max(fontSizePx * 1.5, canvasH * (16 / curveAmount));
-        const chars = Array.from(nameText);
+        const chars = splitCanvasGraphemes(nameText);
         const charWidths = chars.map(c => ctx.measureText(c).width * nameScaleX);
         const rawTextW = charWidths.reduce((sum, w) => sum + w, 0);
         const spacingPx = panelConf.nameConfig.letterSpacing ? Math.round(panelConf.nameConfig.letterSpacing * (canvasW / 15)) : 0;

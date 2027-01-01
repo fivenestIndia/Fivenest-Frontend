@@ -18,7 +18,11 @@ import { RULER_UNITS, DEFAULT_STUDIO_FONTS, type RulerUnit } from './rulerUnits'
 import { 
   processAndRegisterUploadedFont, 
   loadFontBinaryIntoBrowser, 
-  dataUrlToArrayBuffer 
+  dataUrlToArrayBuffer,
+  isLegacyIndicFont,
+  resolveCanvasDisplayText,
+  shouldPreserveShapedTextRun,
+  splitCanvasGraphemes,
 } from '../../lib/fontLoader';
 import {
   type DesignPresetItem,
@@ -2022,10 +2026,15 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
 
   const updateTextConfig = (textType: 'name' | 'number' | 'sizeTag', fields: Partial<TextConfig>) => {
     const configKey = textType === 'name' ? 'nameConfig' : textType === 'number' ? 'numberConfig' : 'sizeTagConfig';
+    const nextFields: Partial<TextConfig> = { ...fields };
+    if (fields.fontFamily && isLegacyIndicFont(fields.fontFamily)) {
+      if (nextFields.caseType === undefined) nextFields.caseType = 'normal';
+      if (nextFields.letterSpacing === undefined) nextFields.letterSpacing = 0;
+    }
     updateActivePanel({
       [configKey]: {
         ...(activePanel[configKey] || { enabled: true, yPos: 4, fontSize: 34, color: '#ff1744', strokeColor: '#000000', strokeWidth: textType === 'name' ? 1.8 : textType === 'number' ? 0.7 : 3, fontFamily: 'OldSport02AthleticNcv-E0gj', maxW: textType === 'name' ? 11 : textType === 'number' ? 9 : 10, caseType: 'uppercase', effect: 'none' }),
-        ...fields
+        ...nextFields
       }
     });
   };
@@ -2449,7 +2458,7 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
           (ctx as any).letterSpacing = '0px';
         }
 
-        const displayName = conf.caseType === 'uppercase' ? text.toUpperCase() : text;
+        const displayName = resolveCanvasDisplayText(text, conf.caseType, conf.fontFamily);
         if (!displayName) {
           ctx.restore();
           return;
@@ -2460,11 +2469,16 @@ export const Designer: React.FC<DesignerProps> = ({ designConfig, onDesignConfig
         const defaultScaleX = layerKey === 'name' ? 1.10 : layerKey === 'number' ? 0.90 : 1.0;
         const scaleX = conf.scaleX !== undefined ? conf.scaleX : defaultScaleX;
 
-        // Measure individual characters and compute accurate kerning + letter spacing (incorporating scaleX)
-        const chars = Array.from(displayName);
+        const preserveShaped = shouldPreserveShapedTextRun(displayName, conf.fontFamily);
+        const chars = splitCanvasGraphemes(displayName);
         const charWidths = chars.map(c => ctx.measureText(c).width * scaleX);
-        const rawTextW = charWidths.reduce((sum, w) => sum + w, 0);
-        const spacingPx = (conf.letterSpacing && conf.letterSpacing > 0) ? Math.round(conf.letterSpacing * scale) : 0;
+        const shapedTextW = ctx.measureText(displayName).width * scaleX;
+        const spacingPx = (!preserveShaped && conf.letterSpacing && conf.letterSpacing > 0)
+          ? Math.round(conf.letterSpacing * scale)
+          : 0;
+        const rawTextW = (spacingPx <= 0 && !conf.isVertical && conf.effect !== 'arch')
+          ? shapedTextW
+          : charWidths.reduce((sum, w) => sum + w, 0);
         const totalSpacing = Math.max(0, chars.length - 1) * spacingPx;
         const totalTextW = rawTextW + totalSpacing;
 

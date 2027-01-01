@@ -101,7 +101,7 @@
 @font-face {
   font-family: 'Khand-Bold';
   src: url('/fonts/Khand-Bold.ttf') format('truetype');
-  font-weight: bold;
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }
@@ -109,7 +109,7 @@
 @font-face {
   font-family: 'Khand-SemiBold';
   src: url('/fonts/Khand-SemiBold.ttf') format('truetype');
-  font-weight: 600;
+  font-weight: 100 900;
   font-style: normal;
   font-display: swap;
 }

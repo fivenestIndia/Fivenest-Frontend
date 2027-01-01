@@ -31,7 +31,14 @@ import {
   recoverCrashedExportSessions,
 } from '../lib/exportHoldService';
 import { mergeSizesData, syncToLocalStorage, getLocalSizesDataSnapshot, switchActiveUserSizesCache, type SizeEditorData } from '../lib/sizesSyncService';
-import { cleanRebuildFont, detectFontMimeType, arrayBufferToDataUrl } from '../lib/fontLoader';
+import {
+  cleanRebuildFont,
+  detectFontMimeType,
+  arrayBufferToDataUrl,
+  resolveCanvasDisplayText,
+  shouldPreserveShapedTextRun,
+  splitCanvasGraphemes,
+} from '../lib/fontLoader';
 import { defaultSizes, DEFAULT_SIZE_AGE_MAP, DEFAULT_COLLAR_EXPORT_SIZES } from '../components/studio/sizesDb';
 
 function makeEmptyStore(): OrderStore {
@@ -588,5 +595,27 @@ describe('PC Font Sanitizer (OS/2 ASCII order, cmap rangeShift, post 3.0)', () =
     // MIME & DataURL format
     expect(detectFontMimeType(out)).toBe('font/ttf');
     expect(arrayBufferToDataUrl(out).startsWith('data:font/ttf;base64,')).toBe(true);
+  });
+
+  it('preserves Shree-Lipi case & Khand Devanagari shaping without uppercase corruption or letter-spacing splits', () => {
+    // 1. Legacy Shree-Lipi text 'öX\\' must never be uppercased ('ö' -> 'Ö' corrupts 'ह' into 'द्र')
+    expect(resolveCanvasDisplayText('öX\\', 'uppercase', 'SHREE-DEV7-2317')).toBe('öX\\');
+    expect(resolveCanvasDisplayText('amO', 'uppercase', 'SHREE-DEV7-4677')).toBe('amO');
+    expect(resolveCanvasDisplayText('öX\\', 'uppercase', 'CustomUserFont')).toBe('öX\\');
+
+    // 2. Unicode Devanagari preserves shaping; English Latin still uppercases cleanly
+    expect(resolveCanvasDisplayText('हृदय', 'uppercase', 'Khand-Bold')).toBe('हृदय');
+    expect(resolveCanvasDisplayText('Virat', 'uppercase', 'OldSport02AthleticNcv-E0gj')).toBe('VIRAT');
+    expect(resolveCanvasDisplayText('Virat', 'uppercase', 'Khand-Bold')).toBe('VIRAT');
+
+    // 3. Single shaped run guard prevents letter-spacing from splitting Devanagari/Shree-Lipi glyphs
+    expect(shouldPreserveShapedTextRun('öX\\', 'SHREE-DEV7-2317')).toBe(true);
+    expect(shouldPreserveShapedTextRun('amO', 'SHREE-DEV7-2317')).toBe(true);
+    expect(shouldPreserveShapedTextRun('हृदय', 'Khand-Bold')).toBe(true);
+    expect(shouldPreserveShapedTextRun('VIRAT', 'OldSport02AthleticNcv-E0gj')).toBe(false);
+    expect(shouldPreserveShapedTextRun('VIRAT', 'Khand-Bold')).toBe(false);
+
+    // 4. Grapheme clustering keeps combining vowel signs (matras) attached to base consonant
+    expect(splitCanvasGraphemes('हृदय')).toEqual(['हृ', 'द', 'य']);
   });
 });
